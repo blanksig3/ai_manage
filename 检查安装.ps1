@@ -147,6 +147,27 @@ if (Test-Path -LiteralPath $watchdogScript -PathType Leaf) {
     Fail "缺少 Antigravity 看门狗脚本：$watchdogScript"
 }
 
+$peerScript = Join-Path $rulesDir 'tools\agy_peer_subagent.py'
+if (Test-Path -LiteralPath $peerScript -PathType Leaf) {
+    Pass "跨 AI 子代理桥接脚本：$peerScript"
+    if ($pythonExe) {
+        $peerOut = & $pythonExe -X utf8 $peerScript --self-test 2>&1
+        if ($LASTEXITCODE -eq 0 -and ($peerOut -join "`n") -match 'SELFTEST PASS') { Pass '跨 AI 子代理 SELFTEST' }
+        else { Fail "跨 AI 子代理 SELFTEST：$($peerOut -join ' ')" }
+    } else {
+        Warn '未检测到 Python 3，跳过跨 AI 子代理自检。'
+    }
+    $agyMcpPath = Join-Path $UserHome '.gemini\config\mcp_config.json'
+    $agyPluginJson = Join-Path $UserHome '.gemini\config\plugins\ai-peer-subagents\plugin.json'
+    if ((Test-Path -LiteralPath $agyMcpPath -PathType Leaf) -and (Test-Path -LiteralPath $agyPluginJson -PathType Leaf)) {
+        Pass 'Antigravity 全局跨 AI MCP 与插件已就绪（ai-peer-subagents）'
+    } else {
+        Warn 'Antigravity 全局跨 AI 插件尚未激活（重跑 安装.ps1 或从右键菜单启动 Antigravity 即自动配置）。'
+    }
+} else {
+    Fail "缺少跨 AI 子代理桥接脚本：$peerScript"
+}
+
 $purgeProfile = Join-Path (Join-Path $UserHome '.dsh') 'profiles\dsh-tui'
 $purgePkg = Join-Path $purgeProfile 'node_modules\dsh-purge-community\package.json'
 if (Test-Path -LiteralPath $purgePkg -PathType Leaf) {

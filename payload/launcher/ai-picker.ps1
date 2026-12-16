@@ -395,19 +395,30 @@ if ($DryRun) {
     Write-Host ("[DryRun] HTTP_PROXY={0}" -f $env:HTTP_PROXY)
     if ($toolSel.id -eq 'antigravity') {
         Write-Host '[DryRun] AGY_WATCHDOG=singleton-terminal-after-start'
+        Write-Host '[DryRun] AGY_PEER_SUBAGENT=ai-peer-subagents(codex-63-max/claude/dsh)'
     }
     exit 0
 }
 
 if ($toolSel.id -eq 'antigravity') {
+    $pyExe = Find-PythonCommand
+    $proxyMode = if ($netSel.proxy) { 'custom' } else { 'direct' }
+    $peerCandidates = @(
+        (Join-Path (Join-Path $env:USERPROFILE '.ai-global-rules') 'tools\agy_peer_subagent.py'),
+        (Join-Path $PSScriptRoot '..\global-rules\tools\agy_peer_subagent.py')
+    )
+    $peerScript = $peerCandidates | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+    if ($peerScript -and $pyExe) {
+        $peerArgs = @('-X', 'utf8', $peerScript, '--install-agy', '--proxy-mode', $proxyMode)
+        if ($netSel.proxy) { $peerArgs += @('--proxy-url', [string]$netSel.proxy) }
+        & $pyExe @peerArgs | Out-Null
+    }
     $watchdogCandidates = @(
         (Join-Path (Join-Path $env:USERPROFILE '.ai-global-rules') 'tools\agy_watchdog.py'),
         (Join-Path $PSScriptRoot '..\global-rules\tools\agy_watchdog.py')
     )
     $watchdogScript = $watchdogCandidates | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
-    $pyExe = Find-PythonCommand
     if ($watchdogScript -and $pyExe) {
-        $proxyMode = if ($netSel.proxy) { 'custom' } else { 'direct' }
         $wdArgs = @('-X', 'utf8', ('"{0}"' -f $watchdogScript), '--ensure-daemon', '--launcher-pid', "$PID", '--wait-for-agy', '15', '--proxy-mode', $proxyMode)
         if ($netSel.proxy) { $wdArgs += @('--proxy-url', ('"{0}"' -f [string]$netSel.proxy)) }
         Start-Process -FilePath $pyExe -ArgumentList $wdArgs -WindowStyle Hidden

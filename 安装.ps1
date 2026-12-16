@@ -476,14 +476,24 @@ if ($pyCmd -and (Test-Path -LiteralPath $pyCmd.Source -PathType Leaf)) {
         if ($hit -and (Test-Path -LiteralPath $hit.FullName -PathType Leaf)) { $pythonExe = $hit.FullName; break }
     }
 }
+$peerScript = Join-Path $RulesDir 'tools\agy_peer_subagent.py'
+if (-not (Test-Path -LiteralPath $peerScript -PathType Leaf)) { throw "缺少跨 AI 子代理桥接脚本：$peerScript" }
 if ($pythonExe) {
     $wdOutput = & $pythonExe -X utf8 $watchdogScript --self-test 2>&1
     if ($LASTEXITCODE -ne 0 -or ($wdOutput -join "`n") -notmatch 'SELFTEST PASS') {
         throw "Antigravity 看门狗自检失败：$($wdOutput -join ' ')"
     }
-    Write-Ok '启动器 SELFTEST PASS；规则文档检查 PASS；看门狗 SELFTEST PASS；未发现残留令牌。'
+    $peerTestOut = & $pythonExe -X utf8 $peerScript --self-test 2>&1
+    if ($LASTEXITCODE -ne 0 -or ($peerTestOut -join "`n") -notmatch 'SELFTEST PASS') {
+        throw "Antigravity 跨 AI 子代理自检失败：$($peerTestOut -join ' ')"
+    }
+    $peerInstallOut = & $pythonExe -X utf8 $peerScript --install-agy --user-home $UserHome --proxy-mode auto 2>&1
+    if ($LASTEXITCODE -ne 0) {
+        throw "Antigravity 跨 AI 子代理全局安装失败：$($peerInstallOut -join ' ')"
+    }
+    Write-Ok '启动器 SELFTEST PASS；规则文档检查 PASS；看门狗 SELFTEST PASS；跨 AI 子代理 SELFTEST PASS；已配置 ~/.gemini/config。'
 } else {
-    Write-Warn2 '未检测到 Python 3，跳过 Antigravity 看门狗自检；需要时请安装 Python 3。'
+    Write-Warn2 '未检测到 Python 3，跳过 Antigravity 看门狗与跨 AI 子代理自检；需要时请安装 Python 3。'
     Write-Ok '启动器 SELFTEST PASS；规则文档检查 PASS；未发现残留令牌。'
 }
 

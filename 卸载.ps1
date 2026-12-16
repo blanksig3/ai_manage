@@ -156,6 +156,22 @@ Remove-ManagedBlock $claudeEntry (Join-Path $uninstallBackup 'entries') $claudeE
 Remove-ManagedBlock $codexEntry (Join-Path $uninstallBackup 'entries') $codexEntryInstall
 Write-Ok '只移除本安装器标记块，块外内容保留。'
 
+$peerScriptUn = Join-Path $rulesDir 'tools\agy_peer_subagent.py'
+if (Test-Path -LiteralPath $peerScriptUn -PathType Leaf) {
+    $pyUnCmd = Get-Command 'python.exe' -CommandType Application -ErrorAction SilentlyContinue | Where-Object { $_.Source -and ($_.Source -notlike '*\Microsoft\WindowsApps\*') } | Select-Object -First 1
+    $pyUnExe = if ($pyUnCmd -and (Test-Path -LiteralPath $pyUnCmd.Source -PathType Leaf)) { $pyUnCmd.Source } else { '' }
+    if (-not $pyUnExe) {
+        foreach ($pat in @((Join-Path $env:LOCALAPPDATA 'Programs\Python\Python*\python.exe'), 'C:\Python*\python.exe', 'D:\Python\Python*\python.exe')) {
+            $hit = Get-Item -Path $pat -ErrorAction SilentlyContinue | Sort-Object FullName -Descending | Select-Object -First 1
+            if ($hit -and (Test-Path -LiteralPath $hit.FullName -PathType Leaf)) { $pyUnExe = $hit.FullName; break }
+        }
+    }
+    if ($pyUnExe) {
+        try { & $pyUnExe -X utf8 $peerScriptUn --uninstall-agy --user-home $UserHome | Out-Null } catch { }
+        Write-Ok '已清理本包托管的 Antigravity 跨 AI 子代理 MCP/插件项（保留其他插件与用户对话）。'
+    }
+}
+
 if (-not $SkipRegistry -and -not [bool]$state.registrySkipped) {
     Write-Step '恢复安装前的右键菜单状态'
     foreach ($snapshot in @($state.original.registrySnapshots)) {
