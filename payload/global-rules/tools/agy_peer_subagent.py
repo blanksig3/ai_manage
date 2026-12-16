@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import argparse
+import atexit
+import ctypes
 import glob
 import json
 import os
@@ -11,6 +13,8 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import tomllib
 from datetime import datetime, timezone
 from pathlib import Path
@@ -45,6 +49,343 @@ def _codex_config_path(user_home: Path | None = None) -> Path:
 def _bindings_file_path(user_home: Path | None = None) -> Path:
     base = Path(user_home) if user_home else Path.home()
     return base / ".gemini" / "config" / "peer_session_bindings.json"
+
+
+def _live_logs_dir(user_home: Path | None = None) -> Path:
+    base = Path(user_home) if user_home else Path.home()
+    return base / ".gemini" / "config" / "peer_live_logs"
+
+
+def _live_log_paths(agy_conv_id: str, peer: str, user_home: Path | None = None) -> tuple[Path, Path]:
+    safe = re.sub(r"[^0-9A-Za-z._-]+", "_", f"{agy_conv_id}_{peer}").strip("_")[:96] or "default"
+    d = _live_logs_dir(user_home)
+    return d / f"{safe}.log", d / f"{safe}.pid"
+
+
+def _is_pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        try:
+            handle = ctypes.windll.kernel32.OpenProcess(0x1000, False, int(pid))
+            if not handle:
+                return False
+            try:
+                code = ctypes.c_ulong(0)
+                if ctypes.windll.kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                    return int(code.value) == 259  # STILL_ACTIVE
+                return False
+            finally:
+                ctypes.windll.kernel32.CloseHandle(handle)
+        except Exception:
+            return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def _append_live_log(log_path: Path | None, text: str, lock: threading.Lock | None = None) -> None:
+    if log_path is None or not text:
+        return
+    try:
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        if lock is not None:
+            with lock:
+                with log_path.open("a", encoding="utf-8", errors="replace", newline="\n") as fh:
+                    fh.write(text)
+                    fh.flush()
+        else:
+            with log_path.open("a", encoding="utf-8", errors="replace", newline="\n") as fh:
+                fh.write(text)
+                fh.flush()
+    except Exception:
+        pass
+
+
+def _ensure_visible_live_window(
+    *,
+    agy_conv_id: str,
+    peer: str,
+    thread_name: str,
+    session_id: str | None,
+    workdir: str,
+    model: str,
+    effort: str,
+    proxy_url: str | None,
+    user_home: Path | None = None,
+) -> tuple[Path, bool]:
+    """Open (or reuse) a single visible console window for this colleague conversation."""
+    log_path, pid_path = _live_log_paths(agy_conv_id, peer, user_home=user_home)
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    if not log_path.exists():
+        log_path.write_text("", encoding="utf-8")
+
+    if pid_path.is_file():
+        try:
+            old_pid = int(pid_path.read_text(encoding="utf-8", errors="replace").strip())
+            if _is_pid_alive(old_pid):
+                return log_path, False
+        except Exception:
+            pass
+
+    py_exe = _find_python_for_mcp()
+    script_self = str(Path(__file__).resolve())
+    watcher_args = [
+        py_exe,
+        "-X",
+        "utf8",
+        script_self,
+        "--watch-window",
+        "--log-file",
+        str(log_path),
+        "--pid-file",
+        str(pid_path),
+        "--title",
+        thread_name,
+        "--workdir",
+        workdir,
+        "--model",
+        model,
+        "--effort",
+        effort,
+        "--proxy",
+        proxy_url or "direct",
+    ]
+    if session_id:
+        watcher_args.extend(["--session-id", session_id])
+
+    wt = shutil.which("wt") or str(Path(os.environ.get("LOCALAPPDATA", "")) / "Microsoft" / "WindowsApps" / "wt.exe")
+    if wt and Path(wt).is_file():
+        launch_cmd = [wt, "--title", thread_name, "-d", workdir, *watcher_args]
+    else:
+        launch_cmd = watcher_args
+
+    try:
+        subprocess.Popen(
+            launch_cmd,
+            cwd=workdir if Path(workdir).is_dir() else None,
+            creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0),
+        )
+        time.sleep(0.25)
+        return log_path, True
+    except Exception:
+        return log_path, False
+
+
+def _find_codex_rollout_file(session_id: str | None, user_home: Path | None = None) -> Path | None:
+    sid = (session_id or "").strip()
+    if not sid:
+        return None
+    sess_root = _codex_home(user_home) / "sessions"
+    if not sess_root.is_dir():
+        return None
+    matches = sorted(sess_root.rglob(f"*{sid}*.jsonl"), key=lambda p: p.stat().st_mtime, reverse=True)
+    return matches[0] if matches else None
+
+
+def _extract_rollout_line_display(raw_line: str) -> str | None:
+    raw = raw_line.strip()
+    if not raw:
+        return None
+    try:
+        obj = json.loads(raw)
+    except Exception:
+        return None
+    t = obj.get("type")
+    payload = obj.get("payload") or {}
+    if t == "event_msg" and payload.get("type") == "agent_message":
+        msg = str(payload.get("message") or "").strip()
+        if msg:
+            return f"[Codex 实时进展] {msg}\n"
+    elif t == "response_item" and payload.get("type") == "message":
+        role = str(payload.get("role") or "")
+        parts = [str(c.get("text")) for c in (payload.get("content") or []) if isinstance(c, dict) and c.get("text")]
+        txt = "\n".join(parts).strip()
+        if txt and role == "assistant":
+            return f"\n[Codex 回复]\n{txt}\n"
+    return None
+
+
+def run_watch_window(
+    *,
+    log_file: str,
+    pid_file: str,
+    title: str,
+    session_id: str | None,
+    workdir: str | None,
+    model: str,
+    effort: str,
+    proxy: str,
+) -> int:
+    log_path = Path(log_file)
+    pid_path = Path(pid_file)
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    pid_path.parent.mkdir(parents=True, exist_ok=True)
+    pid_path.write_text(str(os.getpid()), encoding="utf-8")
+
+    def _cleanup() -> None:
+        try:
+            if pid_path.is_file() and pid_path.read_text(encoding="utf-8", errors="replace").strip() == str(os.getpid()):
+                pid_path.unlink(missing_ok=True)
+        except Exception:
+            pass
+
+    atexit.register(_cleanup)
+
+    if os.name == "nt":
+        try:
+            ctypes.windll.kernel32.SetConsoleTitleW(title)
+        except Exception:
+            pass
+    try:
+        sys.stdout.write(f"\x1b]0;{title}\x07")
+        sys.stdout.flush()
+    except Exception:
+        pass
+
+    bar = "=" * 72
+    print(bar)
+    print(f"  AGY 同事可视化实时终端  |  {title}")
+    print(f"  模型: {model} ({effort})  |  代理: {proxy}")
+    print(f"  工作目录: {workdir or os.getcwd()}")
+    if session_id:
+        print(f"  绑定会话: {session_id}")
+        print(f"  交互接管: codex resume {session_id}")
+    print(f"  实时日志: {log_path}")
+    print("  提示: 本窗口实时显示 AGY <-> Codex 全部提问、思考、测试与回复（关闭后下次调用会自动重开）")
+    print(bar, flush=True)
+
+    log_offset = 0
+    rollout_path = _find_codex_rollout_file(session_id)
+    rollout_offset = 0
+    last_log_activity = 0.0
+    if rollout_path and rollout_path.is_file() and (not log_path.is_file() or log_path.stat().st_size == 0):
+        # Catch up recent assistant messages from an already-running rollout when log starts empty
+        try:
+            lines = rollout_path.read_text(encoding="utf-8", errors="replace").splitlines()
+            recent_blocks: list[str] = []
+            for ln in lines:
+                disp = _extract_rollout_line_display(ln)
+                if disp:
+                    recent_blocks.append(disp)
+            for blk in recent_blocks[-6:]:
+                sys.stdout.write(blk)
+            sys.stdout.flush()
+            rollout_offset = rollout_path.stat().st_size
+        except Exception:
+            pass
+
+    try:
+        while True:
+            wrote_log = False
+            if log_path.is_file():
+                try:
+                    size = log_path.stat().st_size
+                    if size < log_offset:
+                        log_offset = 0
+                    if size > log_offset:
+                        with log_path.open("rb") as fh:
+                            fh.seek(log_offset)
+                            chunk = fh.read()
+                            log_offset = fh.tell()
+                        if chunk:
+                            sys.stdout.write(chunk.decode("utf-8", errors="replace"))
+                            sys.stdout.flush()
+                            last_log_activity = time.monotonic()
+                            wrote_log = True
+                except Exception:
+                    pass
+
+            if not wrote_log and rollout_path is not None and rollout_path.is_file() and (time.monotonic() - last_log_activity) > 3.0:
+                try:
+                    rsize = rollout_path.stat().st_size
+                    if rsize > rollout_offset:
+                        with rollout_path.open("rb") as rfh:
+                            rfh.seek(rollout_offset)
+                            rchunk = rfh.read()
+                            rollout_offset = rfh.tell()
+                        for ln in rchunk.decode("utf-8", errors="replace").splitlines():
+                            disp = _extract_rollout_line_display(ln)
+                            if disp:
+                                sys.stdout.write(disp)
+                        sys.stdout.flush()
+                except Exception:
+                    pass
+
+            time.sleep(0.15)
+    except KeyboardInterrupt:
+        return 0
+
+
+def _run_streaming_subprocess(
+    cmd: list[str],
+    *,
+    cwd: str,
+    env: dict[str, str],
+    stdin_text: str | None,
+    timeout_sec: int,
+    live_log_path: Path | None = None,
+) -> tuple[int, str, str]:
+    proc = subprocess.Popen(
+        cmd,
+        cwd=cwd,
+        env=env,
+        stdin=subprocess.PIPE if stdin_text is not None else None,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        bufsize=1,
+    )
+    out_chunks: list[str] = []
+    err_chunks: list[str] = []
+    log_lock = threading.Lock()
+
+    def _pump(stream: Any, collector: list[str]) -> None:
+        if stream is None:
+            return
+        try:
+            for line in iter(stream.readline, ""):
+                collector.append(line)
+                if live_log_path is not None:
+                    _append_live_log(live_log_path, line, lock=log_lock)
+        finally:
+            try:
+                stream.close()
+            except Exception:
+                pass
+
+    t_out = threading.Thread(target=_pump, args=(proc.stdout, out_chunks), daemon=True)
+    t_err = threading.Thread(target=_pump, args=(proc.stderr, err_chunks), daemon=True)
+    t_out.start()
+    t_err.start()
+
+    if stdin_text is not None and proc.stdin is not None:
+        try:
+            proc.stdin.write(stdin_text)
+            proc.stdin.flush()
+        except Exception:
+            pass
+        finally:
+            try:
+                proc.stdin.close()
+            except Exception:
+                pass
+
+    try:
+        rc = proc.wait(timeout=max(30, int(timeout_sec)))
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        t_out.join(timeout=3)
+        t_err.join(timeout=3)
+        raise
+
+    t_out.join(timeout=5)
+    t_err.join(timeout=5)
+    return int(rc), "".join(out_chunks), "".join(err_chunks)
 
 
 def _agy_summaries_db_path(user_home: Path | None = None) -> Path:
@@ -808,6 +1149,7 @@ def _run_codex_colleague(
     eff_proxy: str | None,
     timeout_sec: int,
     mark_cli_thread: bool = False,
+    live_log_path: Path | None = None,
 ) -> dict[str, Any]:
     exe = resolve_peer_executable("codex")
     eff_model = (model or DEFAULT_CODEX_MODEL).strip() or DEFAULT_CODEX_MODEL
@@ -896,50 +1238,44 @@ def _run_codex_colleague(
             args.append("-")
             stdin_text = prompt
 
-        proc = subprocess.run(
+        rc, proc_stdout, proc_stderr = _run_streaming_subprocess(
             _build_subprocess_cmd(exe, args),
             cwd=eff_cwd,
             env=env,
-            input=stdin_text,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=max(30, int(timeout_sec)),
+            stdin_text=stdin_text,
+            timeout_sec=timeout_sec,
+            live_log_path=live_log_path,
         )
 
         # Fallback if --thread-source is unsupported on an older Codex version
         if (
-            proc.returncode != 0
+            rc != 0
             and mark_cli_thread
             and "--thread-source" in args
-            and ("unexpected argument" in (proc.stderr or "").lower() or "thread-source" in (proc.stderr or "").lower())
+            and ("unexpected argument" in proc_stderr.lower() or "thread-source" in proc_stderr.lower())
         ):
             idx_ts = args.index("--thread-source")
             del args[idx_ts : idx_ts + 2]
-            proc = subprocess.run(
+            rc, proc_stdout, proc_stderr = _run_streaming_subprocess(
                 _build_subprocess_cmd(exe, args),
                 cwd=eff_cwd,
                 env=env,
-                input=stdin_text,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=max(30, int(timeout_sec)),
+                stdin_text=stdin_text,
+                timeout_sec=timeout_sec,
+                live_log_path=live_log_path,
             )
 
         reply = out_msg_path.read_text(encoding="utf-8", errors="replace").strip() if out_msg_path.is_file() else ""
         if not reply:
-            reply = (proc.stdout or "").strip()
+            reply = proc_stdout.strip()
 
-        combined_meta = (proc.stderr or "") + "\n" + (proc.stdout or "")
+        combined_meta = proc_stderr + "\n" + proc_stdout
         m_sid = SESSION_ID_RE.search(combined_meta)
         returned_sid = m_sid.group(1) if m_sid else (session_id.strip() if session_id else None)
 
         return {
-            "ok": proc.returncode == 0,
-            "returncode": proc.returncode,
+            "ok": rc == 0,
+            "returncode": rc,
             "peer": "codex",
             "model": eff_model,
             "reasoning_effort": eff_effort,
@@ -948,7 +1284,7 @@ def _run_codex_colleague(
             "workdir": eff_cwd,
             "executable": exe,
             "reply": reply,
-            "stderr_tail": (proc.stderr or "")[-2000:].strip(),
+            "stderr_tail": proc_stderr[-2000:].strip(),
         }
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
@@ -1064,6 +1400,7 @@ def run_peer_ask(
     proxy_url: str | None = None,
     direct: bool = False,
     timeout_sec: int = 900,
+    visible_terminal: bool = True,
     user_home: Path | None = None,
 ) -> dict[str, Any]:
     env, eff_proxy = _build_subprocess_env(proxy_url=proxy_url, direct=direct)
@@ -1092,6 +1429,37 @@ def run_peer_ask(
         )
         reused_binding = eff_sid is not None
 
+    live_log_path: Path | None = None
+    want_visible = (
+        visible_terminal
+        and os.environ.get("AGY_PEER_VISIBLE_TERMINAL", "1").strip() != "0"
+        and user_home is None
+    )
+    if want_visible:
+        live_log_path, _ = _ensure_visible_live_window(
+            agy_conv_id=root_id,
+            peer=pid,
+            thread_name=thread_name,
+            session_id=eff_sid,
+            workdir=eff_cwd,
+            model=model,
+            effort=reasoning_effort,
+            proxy_url=eff_proxy,
+            user_home=user_home,
+        )
+        ts_now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        _append_live_log(
+            live_log_path,
+            (
+                f"\n{'=' * 72}\n"
+                f"[{ts_now}] AGY -> {thread_name} (peer={pid}, sandbox={sandbox}, sid={eff_sid or 'auto-create'})\n"
+                f"{'-' * 72}\n"
+                f"{prompt.strip()}\n"
+                f"{'-' * 72}\n"
+                f"[{ts_now}] 同事开始执行（实时流式输出）：\n"
+            ),
+        )
+
     if pid == "codex" or review:
         out = _run_codex_colleague(
             prompt=prompt,
@@ -1108,6 +1476,7 @@ def run_peer_ask(
             eff_proxy=eff_proxy,
             timeout_sec=timeout_sec,
             mark_cli_thread=(not review and not unmanaged_ephemeral and not eff_sid),
+            live_log_path=live_log_path,
         )
         if (
             not review
@@ -1133,6 +1502,7 @@ def run_peer_ask(
                     eff_proxy=eff_proxy,
                     timeout_sec=timeout_sec,
                     mark_cli_thread=True,
+                    live_log_path=live_log_path,
                 )
                 reused_binding = False
                 resolution = "auto_created_after_missing"
@@ -1160,6 +1530,17 @@ def run_peer_ask(
     out["thread_name"] = thread_name
     out["reused_binding"] = reused_binding
     out["resolution"] = "auto_created" if (not reused_binding and resolution == "auto_create") else resolution
+    if live_log_path is not None:
+        ts_done = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        _append_live_log(
+            live_log_path,
+            (
+                f"\n{'-' * 72}\n"
+                f"[{ts_done}] 完成 rc={out.get('returncode')} | sid={out.get('session_id') or '-'} | resolution={out.get('resolution')}\n"
+                f"{'=' * 72}\n"
+            ),
+        )
+        out["live_log_path"] = str(live_log_path)
 
     returned_sid = str(out.get("session_id") or "").strip()
     if not review and not unmanaged_ephemeral and returned_sid and out.get("ok"):
@@ -1208,11 +1589,11 @@ def _plugin_rules_markdown(bridge_script_str: str, proxy_display: str) -> str:
    - **命令行兜底（未加载 MCP 时使用）**：
      `{_find_python_for_mcp()} -X utf8 {bridge_script_str} --cli --peer codex --agy-conversation-id <ConversationID> --workdir <目录> --prompt-file <提示词文件>`
 
-2. **双向同事级协同与交替审查工作流**：
-   1. **独立第一视角排查**：不塞预设答案，直接让绑定的 Codex `6.3 max` 同事按自己思路排查并拆解问题。
-   2. **对照讨论定方案**：在同一个绑定对话里追问分歧、对照细节，收敛成简洁直接的联合方案。
-   3. **统一编排执行**：由 `agy` 主代理统一改代码、跑验证与模型训练，避免两头并发写同一个文件冲突。
-   4. **实跑回传再复审**：把修改内容、真实报错/测试/训练日志发回同一绑定对话复审，交替优化到最佳。
+2. **可视化同事终端（严禁隐藏）与源码/测试分工铁律**：
+   - **可视化终端默认开启**：每次调用同事 AI（MCP 或 `--cli`）都会自动打开并复用名为 `<当前对话名称>-agy同事版` 的独立可视化终端窗口（`AGY_PEER_VISIBLE_TERMINAL=1`），实时流式展示提问、思考、测试命令与最终回复，绝不隐藏运行。
+   - **严格分工**：由 `agy` 主代理唯一负责编写和修改项目源码、执行模型训练；Codex 同事只负责独立审核、方案讨论以及在测试目录（如 `tests/codex_review/`）编写并运行交互测试/验证脚本，**禁止直接改动源码**。
+   - **长耗时深度轮次避开 MCP 3 分钟限制**：预计超过 2 分钟的深度排查或交互测试轮次，改用后台命令行 `agy_peer_subagent.py --cli --agy-conversation-id <ConversationID> --prompt-file <提示词文件>` 续接同一绑定对话，依然会在同一可视化终端窗口里实时输出。
+   - 协同节奏：① 独立第一视角排查 → ② 对照讨论定方案 → ③ `agy` 统一写源码/跑验证与训练 → ④ 回传 diff/日志让 Codex 跑测试并复审优化。
 
 3. **个人自用 · 拒绝过度设计**：
    - 本系统为个人自用，不是公司/实验室高安全合规场景；收敛前必做一次“是否过度设计”自查，优先保留简单直观的程序执行逻辑，禁止堆砌繁琐鉴权、空壳抽象和无用配置。
@@ -1266,6 +1647,7 @@ def install_agy_integration(
     if mode_clean == "direct":
         env_block: dict[str, str] = {
             "PYTHONIOENCODING": "utf-8",
+            "AGY_PEER_VISIBLE_TERMINAL": "1",
             "CODEX_DEFAULT_MODEL": DEFAULT_CODEX_MODEL,
             "CODEX_DEFAULT_EFFORT": DEFAULT_CODEX_EFFORT,
             "AGY_PROXY_MODE": "direct",
@@ -1279,6 +1661,7 @@ def install_agy_integration(
             eff_proxy = f"http://{eff_proxy}"
         env_block = {
             "PYTHONIOENCODING": "utf-8",
+            "AGY_PEER_VISIBLE_TERMINAL": "1",
             "CODEX_DEFAULT_MODEL": DEFAULT_CODEX_MODEL,
             "CODEX_DEFAULT_EFFORT": DEFAULT_CODEX_EFFORT,
             "CODEX_PROXY_URL": eff_proxy,
@@ -1833,11 +2216,27 @@ def main() -> int:
     parser.add_argument("--image", action="append", default=[], help="Image file paths.")
     parser.add_argument("--ephemeral", action="store_true", help="Pass --ephemeral (only with --unmanaged-ephemeral).")
     parser.add_argument("--base", default=None, help="Base branch for --review.")
+    parser.add_argument("--watch-window", action="store_true", help="Run visible live colleague terminal viewer.")
+    parser.add_argument("--log-file", default=None, help="Live log file path for --watch-window.")
+    parser.add_argument("--pid-file", default=None, help="PID file path for --watch-window.")
+    parser.add_argument("--title", default="agy同事版", help="Window title for --watch-window.")
+    parser.add_argument("--no-window", action="store_true", help="Disable visible live colleague terminal for this call.")
     parser.add_argument("--timeout-sec", type=int, default=900, help="Subprocess timeout seconds.")
     parser.add_argument("--json", action="store_true", help="JSON output.")
     args = parser.parse_args()
 
     uh = Path(args.user_home) if args.user_home else None
+    if args.watch_window:
+        return run_watch_window(
+            log_file=args.log_file or str(_live_logs_dir() / "default.log"),
+            pid_file=args.pid_file or str(_live_logs_dir() / "default.pid"),
+            title=args.title,
+            session_id=args.session_id,
+            workdir=args.workdir,
+            model=args.model,
+            effort=args.effort,
+            proxy=args.proxy or DEFAULT_PROXY_URL,
+        )
     if args.mcp:
         return serve_mcp()
     if args.self_test:
@@ -1959,6 +2358,7 @@ def main() -> int:
         proxy_url=args.proxy,
         direct=args.direct,
         timeout_sec=args.timeout_sec,
+        visible_terminal=not args.no_window,
         user_home=uh,
     )
     if args.json:
