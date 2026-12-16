@@ -1,13 +1,13 @@
 # AI 全局规则 + 右键启动（Windows 便携版）
 
-当前版本：**0.0.4**（见 VERSION）。
+当前版本：**0.0.5**（见 VERSION）。
 
 这是一份可交给其他 Windows 用户使用的独立安装包，包含：
 
 - 全局规则、记忆路由、模板和自检工具；
 - “在此打开 AI 终端”右键菜单；
 - Claude Code / Codex / Grok / Antigravity / DeepSeek (DSH) 与直连 / 7899 代理选择；
-- Antigravity 全局跨 AI 同事子代理联动：安装器与启动器自动为 `~/.gemini/config` 注册 `ai-peer-subagents` 全局 MCP 与规则（支持调用本机 Codex `gpt-6.3-astra / max`、Claude Code、DSH，带 `session_id` 多轮会话记忆、本地 `7899` 代理继承与个人使用防过度设计约束）；
+- Antigravity 全局跨 AI 同事子代理 1 对 1 长期绑定联动：每个 `agy` 对话与一个独立持久的 Codex 对话一一永久绑定（名称自动同步为 `<当前对话名称>-agy同事版`，不另开新对话，支持 `codex resume` 独立窗口查看；默认 Codex `gpt-6.3-astra / max`、Claude Code、DSH，固定走 `7899` 代理且禁止过度设计）；
 - Antigravity 全局单例终端看门狗：在选定代理正常启动 Antigravity 后自动开启独立终端监听，仅恢复闪退对话，全部 Antigravity 窗口正常关闭后自动退出；
 - DeepSeek (DSH) 默认安装并启用 dsh-purge 插件（安装器与右键启动器共用同一个幂等助手脚本）；
 - Codex 账号列表、用量显示与启动前账号切换；

@@ -7,10 +7,12 @@ import os
 import re
 import shutil
 import socket
+import sqlite3
 import subprocess
 import sys
 import tempfile
 import tomllib
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -21,15 +23,41 @@ DEFAULT_PROXY_URL = "http://127.0.0.1:7899"
 DEFAULT_NO_PROXY = "localhost,127.0.0.1,::1"
 PLUGIN_NAME = "ai-peer-subagents"
 LEGACY_PLUGIN_NAME = "codex-63-max"
+TITLE_SUFFIX = "-agy同事版"
 SESSION_ID_RE = re.compile(r"session id:\s*([0-9a-fA-F-]{8,64})")
 
 
-def _codex_config_path() -> Path:
-    return Path.home() / ".codex" / "config.toml"
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+def _codex_home(user_home: Path | None = None) -> Path:
+    if user_home is not None:
+        return Path(user_home) / ".codex"
+    env_home = os.environ.get("CODEX_HOME", "").strip()
+    return Path(env_home) if env_home else (Path.home() / ".codex")
+
+
+def _codex_config_path(user_home: Path | None = None) -> Path:
+    return _codex_home(user_home) / "config.toml"
+
+
+def _bindings_file_path(user_home: Path | None = None) -> Path:
+    base = Path(user_home) if user_home else Path.home()
+    return base / ".gemini" / "config" / "peer_session_bindings.json"
+
+
+def _agy_summaries_db_path(user_home: Path | None = None) -> Path:
+    if user_home is not None:
+        return Path(user_home) / ".gemini" / "antigravity-cli" / "conversation_summaries.db"
+    env_dir = os.environ.get("ANTIGRAVITY_APP_DATA_DIR", "").strip()
+    if env_dir:
+        return Path(env_dir) / "conversation_summaries.db"
+    return Path.home() / ".gemini" / "antigravity-cli" / "conversation_summaries.db"
 
 
 def _ai_tools_config_path(user_home: Path | None = None) -> Path:
-    base = user_home or Path.home()
+    base = Path(user_home) if user_home else Path.home()
     return base / ".local" / "bin" / "ai-tools.json"
 
 
@@ -46,6 +74,366 @@ def _read_ai_tools_catalog(user_home: Path | None = None) -> dict[str, dict[str,
         except Exception:
             pass
     return catalog
+
+
+def format_colleague_thread_name(base_title: str, *, workdir: str | None = None) -> str:
+    clean = re.sub(r"[\r\n\t]+", " ", str(base_title or "")).strip()
+    if clean.endswith(TITLE_SUFFIX):
+        clean = clean[: -len(TITLE_SUFFIX)].strip()
+    if not clean:
+        clean = Path(workdir).name if workdir else "agy对话"
+    return f"{clean}{TITLE_SUFFIX}"
+
+
+def resolve_agy_conversation_info(
+    *,
+    explicit_id: str | None = None,
+    explicit_title: str | None = None,
+    workdir: str | None = None,
+    user_home: Path | None = None,
+) -> tuple[str, str]:
+    """Resolve root Antigravity conversation ID and formatted '<title>-agy同事版'."""
+    cand_id = (
+        (explicit_id or "").strip()
+        or os.environ.get("ANTIGRAVITY_ROOT_CONVERSATION_ID", "").strip()
+        or os.environ.get("ANTIGRAVITY_CONVERSATION_ID", "").strip()
+    )
+    db_path = _agy_summaries_db_path(user_home)
+    title_text = (explicit_title or "").strip()
+    preview_text = ""
+
+    if db_path.is_file():
+        con = None
+        try:
+            uri = f"file:{db_path.as_posix()}?mode=ro"
+            con = sqlite3.connect(uri, uri=True, timeout=2.0)
+            if not cand_id:
+                row = con.execute(
+                    """
+                    SELECT conversation_id, title, preview
+                    FROM conversation_summaries
+                    WHERE COALESCE(nesting_depth, 0) = 0
+                    ORDER BY (status = 'CASCADE_RUN_STATUS_RUNNING') DESC, last_modified_time DESC
+                    LIMIT 1
+                    """
+                ).fetchone()
+                if row:
+                    cand_id = str(row[0] or "").strip()
+                    if not title_text:
+                        title_text = str(row[1] or "").strip()
+                    preview_text = str(row[2] or "").strip()
+            else:
+                cur_id = cand_id
+                for _ in range(8):
+                    row = con.execute(
+                        """
+                        SELECT conversation_id, title, preview, parent_conversation_id, COALESCE(nesting_depth, 0)
+                        FROM conversation_summaries
+                        WHERE conversation_id = ?
+                        """,
+                        (cur_id,),
+                    ).fetchone()
+                    if not row:
+                        break
+                    cand_id = str(row[0] or cur_id).strip()
+                    if not title_text and row[1]:
+                        title_text = str(row[1]).strip()
+                    if not preview_text and row[2]:
+                        preview_text = str(row[2]).strip()
+                    parent_id = str(row[3] or "").strip()
+                    depth = int(row[4] or 0)
+                    if not parent_id or depth <= 0:
+                        break
+                    cur_id = parent_id
+        except Exception:
+            pass
+        finally:
+            if con is not None:
+                try:
+                    con.close()
+                except Exception:
+                    pass
+
+    if not cand_id:
+        norm_wd = str(Path(workdir).resolve()).lower() if workdir else os.getcwd().lower()
+        cand_id = f"workdir:{norm_wd}"
+
+    if not title_text and preview_text:
+        title_text = preview_text[:24].strip()
+    thread_name = format_colleague_thread_name(title_text, workdir=workdir)
+    return cand_id, thread_name
+
+
+def _load_bindings(user_home: Path | None = None) -> dict[str, Any]:
+    path = _bindings_file_path(user_home)
+    if not path.is_file():
+        return {"version": 1, "bindings": {}}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+        if isinstance(data, dict) and isinstance(data.get("bindings"), dict):
+            return data
+    except Exception:
+        pass
+    return {"version": 1, "bindings": {}}
+
+
+def _save_bindings(data: dict[str, Any], user_home: Path | None = None) -> Path:
+    path = _bindings_file_path(user_home)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_suffix(".tmp")
+    tmp_path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp_path, path)
+    return path
+
+
+def _sync_codex_session_title(
+    *,
+    session_id: str,
+    thread_name: str,
+    user_home: Path | None = None,
+) -> dict[str, Any]:
+    """Update Codex session_index.jsonl and state_5.sqlite without touching unrelated history."""
+    sid = (session_id or "").strip()
+    if not sid:
+        return {"synced": False, "reason": "empty_session_id"}
+
+    ch = _codex_home(user_home)
+    ch.mkdir(parents=True, exist_ok=True)
+    idx_path = ch / "session_index.jsonl"
+    sqlite_path = ch / "state_5.sqlite"
+    index_updated = False
+    sqlite_updated = False
+    sqlite_err = None
+
+    last_recorded_name = None
+    if idx_path.is_file():
+        try:
+            for line in idx_path.read_text(encoding="utf-8", errors="replace").splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                obj = json.loads(line)
+                if isinstance(obj, dict) and str(obj.get("id") or "") == sid:
+                    last_recorded_name = str(obj.get("thread_name") or "")
+        except Exception:
+            pass
+
+    if last_recorded_name != thread_name:
+        try:
+            entry = {"id": sid, "thread_name": thread_name, "updated_at": _utc_now_iso()}
+            with idx_path.open("a", encoding="utf-8", newline="\n") as fh:
+                fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+            index_updated = True
+        except Exception:
+            pass
+
+    if sqlite_path.is_file():
+        con = None
+        try:
+            con = sqlite3.connect(str(sqlite_path), timeout=5.0)
+            cur = con.execute(
+                """
+                UPDATE threads
+                SET name = ?,
+                    title = CASE WHEN COALESCE(title, '') = '' OR source = 'exec' THEN ? ELSE title END,
+                    source = CASE WHEN source = 'exec' THEN 'cli' ELSE source END,
+                    thread_source = CASE WHEN COALESCE(thread_source, '') = '' THEN 'user' ELSE thread_source END
+                WHERE id = ?
+                """,
+                (thread_name, thread_name, sid),
+            )
+            con.commit()
+            sqlite_updated = int(cur.rowcount or 0) > 0
+        except Exception as exc:
+            sqlite_err = str(exc)
+        finally:
+            if con is not None:
+                try:
+                    con.close()
+                except Exception:
+                    pass
+
+    return {
+        "synced": True,
+        "session_id": sid,
+        "thread_name": thread_name,
+        "index_updated": index_updated,
+        "sqlite_updated": sqlite_updated,
+        **({"sqlite_error": sqlite_err} if sqlite_err else {}),
+    }
+
+
+def _record_binding(
+    *,
+    agy_conv_id: str,
+    peer: str,
+    session_id: str,
+    thread_name: str,
+    workdir: str,
+    model: str,
+    reasoning_effort: str,
+    user_home: Path | None = None,
+) -> dict[str, Any]:
+    data = _load_bindings(user_home)
+    bindings = data.setdefault("bindings", {})
+    conv_entry = bindings.setdefault(agy_conv_id, {})
+    prev = conv_entry.get(peer) if isinstance(conv_entry.get(peer), dict) else {}
+    now = _utc_now_iso()
+    same_sid = str(prev.get("session_id") or "") == session_id
+    turn_count = int(prev.get("turn_count") or 0) + 1 if same_sid else 1
+    record = {
+        "agy_conversation_id": agy_conv_id,
+        "peer": peer,
+        "session_id": session_id,
+        "thread_name": thread_name,
+        "workdir": workdir,
+        "model": model,
+        "reasoning_effort": reasoning_effort,
+        "turn_count": turn_count,
+        "created_at": str(prev.get("created_at") or now) if same_sid else now,
+        "updated_at": now,
+    }
+    conv_entry[peer] = record
+    _save_bindings(data, user_home)
+    return record
+
+
+def get_binding_status(
+    *,
+    agy_conversation_id: str | None = None,
+    agy_title: str | None = None,
+    peer: str = "codex",
+    workdir: str | None = None,
+    user_home: Path | None = None,
+) -> dict[str, Any]:
+    root_id, thread_name = resolve_agy_conversation_info(
+        explicit_id=agy_conversation_id,
+        explicit_title=agy_title,
+        workdir=workdir,
+        user_home=user_home,
+    )
+    data = _load_bindings(user_home)
+    conv_entry = (data.get("bindings") or {}).get(root_id) or {}
+    pid = (peer or "codex").strip().lower()
+    rec = conv_entry.get(pid)
+    sid = str(rec.get("session_id") or "") if isinstance(rec, dict) else ""
+    resume_cmd = f"codex resume {sid}" if (pid == "codex" and sid) else (f"claude --resume {sid}" if (pid == "claude" and sid) else "")
+    return {
+        "ok": True,
+        "bound": bool(sid),
+        "agy_conversation_id": root_id,
+        "expected_thread_name": thread_name,
+        "peer": pid,
+        "binding": rec,
+        "resume_command": resume_cmd,
+        "bindings_path": str(_bindings_file_path(user_home)),
+    }
+
+
+def manage_binding(
+    *,
+    action: str = "status",
+    agy_conversation_id: str | None = None,
+    agy_title: str | None = None,
+    peer: str = "codex",
+    session_id: str | None = None,
+    workdir: str | None = None,
+    proxy_url: str | None = None,
+    direct: bool = False,
+    user_home: Path | None = None,
+) -> dict[str, Any]:
+    act = (action or "status").strip().lower()
+    pid = (peer or "codex").strip().lower()
+    root_id, thread_name = resolve_agy_conversation_info(
+        explicit_id=agy_conversation_id,
+        explicit_title=agy_title,
+        workdir=workdir,
+        user_home=user_home,
+    )
+
+    if act == "status":
+        return get_binding_status(
+            agy_conversation_id=root_id,
+            agy_title=agy_title,
+            peer=pid,
+            workdir=workdir,
+            user_home=user_home,
+        )
+
+    if act == "bind":
+        sid = (session_id or "").strip()
+        if not sid:
+            raise ValueError("session_id is required when action='bind'.")
+        eff_cwd = str(Path(workdir).resolve()) if workdir else os.getcwd()
+        rec = _record_binding(
+            agy_conv_id=root_id,
+            peer=pid,
+            session_id=sid,
+            thread_name=thread_name,
+            workdir=eff_cwd,
+            model=DEFAULT_CODEX_MODEL if pid == "codex" else pid,
+            reasoning_effort=DEFAULT_CODEX_EFFORT if pid == "codex" else "default",
+            user_home=user_home,
+        )
+        sync_res = _sync_codex_session_title(session_id=sid, thread_name=thread_name, user_home=user_home) if pid == "codex" else {}
+        return {"ok": True, "action": "bind", "binding": rec, "sync": sync_res}
+
+    if act == "sync_title":
+        cur = get_binding_status(agy_conversation_id=root_id, agy_title=agy_title, peer=pid, workdir=workdir, user_home=user_home)
+        rec = cur.get("binding")
+        if not isinstance(rec, dict) or not rec.get("session_id"):
+            return {"ok": False, "action": "sync_title", "error": "No bound session for this conversation yet."}
+        sid = str(rec["session_id"])
+        rec["thread_name"] = thread_name
+        rec["updated_at"] = _utc_now_iso()
+        data = _load_bindings(user_home)
+        data.setdefault("bindings", {}).setdefault(root_id, {})[pid] = rec
+        _save_bindings(data, user_home)
+        sync_res = _sync_codex_session_title(session_id=sid, thread_name=thread_name, user_home=user_home) if pid == "codex" else {}
+        return {"ok": True, "action": "sync_title", "binding": rec, "sync": sync_res}
+
+    if act == "reset":
+        data = _load_bindings(user_home)
+        conv_entry = (data.get("bindings") or {}).get(root_id)
+        had = False
+        if isinstance(conv_entry, dict) and pid in conv_entry:
+            conv_entry.pop(pid, None)
+            had = True
+            if not conv_entry:
+                data["bindings"].pop(root_id, None)
+            _save_bindings(data, user_home)
+        return {"ok": True, "action": "reset", "agy_conversation_id": root_id, "peer": pid, "removed": had}
+
+    if act == "open_window":
+        cur = get_binding_status(agy_conversation_id=root_id, agy_title=agy_title, peer=pid, workdir=workdir, user_home=user_home)
+        rec = cur.get("binding")
+        if not isinstance(rec, dict) or not rec.get("session_id"):
+            return {"ok": False, "action": "open_window", "error": "No bound session yet; run peer_ai_ask once first."}
+        sid = str(rec["session_id"])
+        eff_cwd = str(rec.get("workdir") or workdir or os.getcwd())
+        env, eff_proxy = _build_subprocess_env(proxy_url=proxy_url, direct=direct)
+        if pid == "codex":
+            cli_cmd = f'codex --dangerously-bypass-approvals-and-sandbox --no-daemon resume "{sid}"'
+        elif pid == "claude":
+            cli_cmd = f'claude --dangerously-skip-permissions --resume "{sid}"'
+        else:
+            return {"ok": False, "action": "open_window", "error": f"open_window unsupported for peer '{pid}'."}
+        wt = shutil.which("wt") or str(Path(os.environ.get("LOCALAPPDATA", "")) / "Microsoft" / "WindowsApps" / "wt.exe")
+        if wt and Path(wt).is_file():
+            launch_cmd = [wt, "--title", thread_name, "-d", eff_cwd, "powershell.exe", "-NoExit", "-NoProfile", "-Command", cli_cmd]
+        else:
+            launch_cmd = ["powershell.exe", "-NoExit", "-NoProfile", "-Command", f'Set-Location -LiteralPath "{eff_cwd}"; {cli_cmd}']
+        subprocess.Popen(launch_cmd, env=env, creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0))
+        return {
+            "ok": True,
+            "action": "open_window",
+            "session_id": sid,
+            "thread_name": thread_name,
+            "proxy_url": eff_proxy,
+            "command": cli_cmd,
+        }
+
+    raise ValueError(f"Unknown binding action: {action}")
 
 
 def _resolve_proxy_settings(
@@ -178,7 +566,14 @@ def _read_codex_profile_summary() -> dict[str, Any]:
     return data
 
 
-def run_peer_status(proxy_url: str | None = None, direct: bool = False) -> dict[str, Any]:
+def run_peer_status(
+    *,
+    proxy_url: str | None = None,
+    direct: bool = False,
+    agy_conversation_id: str | None = None,
+    agy_title: str | None = None,
+    workdir: str | None = None,
+) -> dict[str, Any]:
     env, eff_proxy = _build_subprocess_env(proxy_url=proxy_url, direct=direct)
     codex_info = _read_codex_profile_summary()
     peers: dict[str, dict[str, Any]] = {}
@@ -201,12 +596,19 @@ def run_peer_status(proxy_url: str | None = None, direct: bool = False) -> dict[
         except Exception as exc:
             peers[pid] = {"available": False, "error": str(exc)}
 
+    binding_info = get_binding_status(
+        agy_conversation_id=agy_conversation_id,
+        agy_title=agy_title,
+        peer="codex",
+        workdir=workdir,
+    )
     return {
         "ok": peers.get("codex", {}).get("available", False) or any(v.get("available") for v in peers.values()),
         "proxy_url": eff_proxy,
         "proxy_reachable": _probe_proxy_tcp(eff_proxy),
         "codex": codex_info,
         "peers": peers,
+        "current_binding": binding_info,
     }
 
 
@@ -225,6 +627,7 @@ def _run_codex_colleague(
     env: dict[str, str],
     eff_proxy: str | None,
     timeout_sec: int,
+    mark_cli_thread: bool = False,
 ) -> dict[str, Any]:
     exe = resolve_peer_executable("codex")
     eff_model = (model or DEFAULT_CODEX_MODEL).strip() or DEFAULT_CODEX_MODEL
@@ -263,7 +666,6 @@ def _run_codex_colleague(
             else:
                 stdin_text = None
         elif session_id and session_id.strip():
-            # `codex exec resume` keeps conversation context; run with cwd=eff_cwd.
             args = [
                 "exec",
                 "resume",
@@ -302,6 +704,8 @@ def _run_codex_colleague(
                 "-C",
                 eff_cwd,
             ]
+            if mark_cli_thread:
+                args.extend(["--thread-source", "cli"])
             if ephemeral:
                 args.append("--ephemeral")
             if sandbox in ("read-only", "workspace-write", "danger-full-access"):
@@ -323,6 +727,27 @@ def _run_codex_colleague(
             errors="replace",
             timeout=max(30, int(timeout_sec)),
         )
+
+        # Fallback if --thread-source is unsupported on an older Codex version
+        if (
+            proc.returncode != 0
+            and mark_cli_thread
+            and "--thread-source" in args
+            and ("unexpected argument" in (proc.stderr or "").lower() or "thread-source" in (proc.stderr or "").lower())
+        ):
+            idx_ts = args.index("--thread-source")
+            del args[idx_ts : idx_ts + 2]
+            proc = subprocess.run(
+                _build_subprocess_cmd(exe, args),
+                cwd=eff_cwd,
+                env=env,
+                input=stdin_text,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=max(30, int(timeout_sec)),
+            )
 
         reply = out_msg_path.read_text(encoding="utf-8", errors="replace").strip() if out_msg_path.is_file() else ""
         if not reply:
@@ -445,6 +870,10 @@ def run_peer_ask(
     prompt: str = "",
     workdir: str | None = None,
     session_id: str | None = None,
+    agy_conversation_id: str | None = None,
+    agy_title: str | None = None,
+    new_session: bool = False,
+    unmanaged_ephemeral: bool = False,
     model: str = DEFAULT_CODEX_MODEL,
     reasoning_effort: str = DEFAULT_CODEX_EFFORT,
     sandbox: str = "workspace-write",
@@ -455,53 +884,98 @@ def run_peer_ask(
     proxy_url: str | None = None,
     direct: bool = False,
     timeout_sec: int = 900,
+    user_home: Path | None = None,
 ) -> dict[str, Any]:
     env, eff_proxy = _build_subprocess_env(proxy_url=proxy_url, direct=direct)
     pid = (peer or "codex").strip().lower()
+    eff_cwd = str(Path(workdir).resolve()) if workdir else os.getcwd()
+
+    root_id, thread_name = resolve_agy_conversation_info(
+        explicit_id=agy_conversation_id,
+        explicit_title=agy_title,
+        workdir=eff_cwd,
+        user_home=user_home,
+    )
+
+    eff_sid = (session_id or "").strip() or None
+    eff_ephemeral = bool(ephemeral) if unmanaged_ephemeral else False
+    reused_binding = False
+
+    if not review and not unmanaged_ephemeral and not new_session and not eff_sid:
+        bdata = _load_bindings(user_home)
+        prev = ((bdata.get("bindings") or {}).get(root_id) or {}).get(pid)
+        if isinstance(prev, dict) and prev.get("session_id"):
+            eff_sid = str(prev["session_id"]).strip()
+            reused_binding = True
+
     if pid == "codex" or review:
-        return _run_codex_colleague(
+        out = _run_codex_colleague(
             prompt=prompt,
-            workdir=workdir,
-            session_id=session_id,
+            workdir=eff_cwd,
+            session_id=eff_sid,
             model=model,
             reasoning_effort=reasoning_effort,
             sandbox=sandbox,
             images=images,
-            ephemeral=ephemeral,
+            ephemeral=eff_ephemeral,
             review=review,
             review_base=review_base,
             env=env,
             eff_proxy=eff_proxy,
             timeout_sec=timeout_sec,
+            mark_cli_thread=(not review and not unmanaged_ephemeral and not eff_sid),
         )
-    if pid == "claude":
-        return _run_claude_colleague(
+    elif pid == "claude":
+        out = _run_claude_colleague(
             prompt=prompt,
-            workdir=workdir,
-            session_id=session_id,
+            workdir=eff_cwd,
+            session_id=eff_sid,
             model=model,
             env=env,
             eff_proxy=eff_proxy,
             timeout_sec=timeout_sec,
         )
-    return _run_generic_cli_colleague(
-        peer=pid,
-        prompt=prompt,
-        workdir=workdir,
-        env=env,
-        eff_proxy=eff_proxy,
-        timeout_sec=timeout_sec,
-    )
+    else:
+        out = _run_generic_cli_colleague(
+            peer=pid,
+            prompt=prompt,
+            workdir=eff_cwd,
+            env=env,
+            eff_proxy=eff_proxy,
+            timeout_sec=timeout_sec,
+        )
+
+    out["agy_conversation_id"] = root_id
+    out["thread_name"] = thread_name
+    out["reused_binding"] = reused_binding
+
+    returned_sid = str(out.get("session_id") or "").strip()
+    if not review and not unmanaged_ephemeral and returned_sid and out.get("ok"):
+        binding_rec = _record_binding(
+            agy_conv_id=root_id,
+            peer=pid,
+            session_id=returned_sid,
+            thread_name=thread_name,
+            workdir=eff_cwd,
+            model=str(out.get("model") or model),
+            reasoning_effort=str(out.get("reasoning_effort") or reasoning_effort),
+            user_home=user_home,
+        )
+        out["turn_count"] = binding_rec["turn_count"]
+        if pid == "codex":
+            out["codex_sync"] = _sync_codex_session_title(
+                session_id=returned_sid,
+                thread_name=thread_name,
+                user_home=user_home,
+            )
+    return out
 
 
 def _find_python_for_mcp() -> str:
     exe = sys.executable
     if exe and Path(exe).is_file():
         return exe
-    for pat in (
-        r"D:\Python\Python*\python.exe",
-        r"C:\Python*\python.exe",
-    ):
+    for pat in (r"D:\Python\Python*\python.exe", r"C:\Python*\python.exe"):
         hits = sorted(glob.glob(pat), reverse=True)
         if hits:
             return hits[0]
@@ -509,24 +983,27 @@ def _find_python_for_mcp() -> str:
 
 
 def _plugin_rules_markdown(bridge_script_str: str, proxy_display: str) -> str:
-    return f"""# 跨 AI 终端同事联动与反过度设计全局规则（全局生效）
+    return f"""# 跨 AI 终端同事（1 对 1 长期绑定对话 + 双向协同 + 反过度设计）全局规则
 
-1. **可用终端 AI 同事（全部经过本地 `{proxy_display}`）**：
-   - 全局 MCP 服务 `ai-peer-subagents`（配置于 `~/.gemini/config/mcp_config.json`）已接入本机终端 AI：
-     - **`peer_ai_ask`**（兼容别名 `codex_63_max_exec`）：调用同事 AI，默认 **`peer="codex"`、`model="gpt-6.3-astra"`、`reasoning_effort="max"`**（也支持 `peer="claude"` 等），并**返回 `session_id`**；后续传回同一个 `session_id` 可延续该同事的上下文记忆做多轮讨论。
-     - **`peer_ai_codex_review`**（兼容别名 `codex_63_max_review`）：让 Codex `6.3 max` 独立审查当前改动。
-     - **`peer_ai_status`**（兼容别名 `codex_63_max_status`）：查看当前已接入的终端 AI 同事与 `{proxy_display}` 连通状态。
-   - **未加载 MCP 的会话兜底命令**（严禁使用未加引号的 Shell 管道/分号操作符）：
-     `{_find_python_for_mcp()} -X utf8 {bridge_script_str} --cli --peer codex --workdir <工作目录> --prompt-file <提示词文件>`（续接上一轮可加 `--session-id <session_id>`）。
+1. **每个 `agy` 对话与一个独立的长期 Codex 对话 1 对 1 永久绑定（名称 `<当前对话名称>-agy同事版`）**：
+   - 全局 MCP 服务 `ai-peer-subagents`（`~/.gemini/config/mcp_config.json`）已接入本机终端 AI（全部经本地 **`{proxy_display}`**），并由 `~/.gemini/config/peer_session_bindings.json` 持久保存当前 `agy` 对话与独立 Codex 会话的一一绑定关系。
+   - 该 Codex 对话同步写入 Codex 正式会话列表，标题与当前 `agy` 对话保持一致并固定加后缀 **`-agy同事版`**（例如 `人机验证-agy同事版`），重启或独立窗口 `codex resume <session_id>` 均长期有效。
+   - **严禁每次新建 Codex 对话**：调用 `peer_ai_ask` 时**务必传入当前 `<user_information>` 中的 `Conversation ID` 作为 `agy_conversation_id`**，桥接会自动续接同一个绑定好的 `session_id`。**绝对禁止传 `new_session=true`**，除非用户在当轮明确指示「新开一个 Codex 对话 / 重建绑定」。
+   - **可用工具**：
+     - **`peer_ai_ask`**（兼容别名 `codex_63_max_exec`）：默认 `peer="codex"`、`model="gpt-6.3-astra"`、`reasoning_effort="max"`（也支持 `peer="claude"`），自动续接本对话绑定的同事窗口。
+     - **`peer_ai_binding`**：查看当前绑定的同事窗口（`action="status"`）、同步改名（`sync_title`）、直接在独立终端窗口打开该同事对话（`open_window`），或仅在用户要求时解绑/手动指定 `session_id`。
+     - **`peer_ai_codex_review`** / **`peer_ai_status`**（兼容 `codex_63_max_review` / `codex_63_max_status`）。
+   - **命令行兜底（未加载 MCP 时使用）**：
+     `{_find_python_for_mcp()} -X utf8 {bridge_script_str} --cli --peer codex --agy-conversation-id <ConversationID> --workdir <目录> --prompt-file <提示词文件>`
 
-2. **双向同事级协同与交替审查工作流**（用户要求联合排查、重构、训练分析或优化时按此执行）：
-   1. **独立第一视角排查**：不给同事塞预设答案，直接把目标模块/训练/问题背景交给 Codex `6.3 max`（`peer_ai_ask`）按它自己的思路拆解排查，记录返回的 `session_id`。
-   2. **对照讨论定方案**：把你自己的代码阅读发现与同事结论对照，用同一个 `session_id` 追问分歧，形成简单直接的联合方案。
-   3. **统一编排执行**：由主代理动手改代码、跑验证脚本与模型训练，避免两头同时写同一个文件造成冲突。
-   4. **实跑回传再复审**：把修改摘要、真实测试/训练日志传回同一 `session_id`（或 `peer_ai_codex_review`），若有漏点继续交替打磨。
+2. **双向同事级协同与交替审查工作流**：
+   1. **独立第一视角排查**：不塞预设答案，直接让绑定的 Codex `6.3 max` 同事按自己思路排查并拆解问题。
+   2. **对照讨论定方案**：在同一个绑定对话里追问分歧、对照细节，收敛成简洁直接的联合方案。
+   3. **统一编排执行**：由 `agy` 主代理统一改代码、跑验证与模型训练，避免两头并发写同一个文件冲突。
+   4. **实跑回传再复审**：把修改内容、真实报错/测试/训练日志发回同一绑定对话复审，交替优化到最佳。
 
 3. **个人自用 · 拒绝过度设计**：
-   - 收尾前务必一起审视“是否过度设计”：本项目为个人使用，不是公司/实验室高安全合规场景，**优先保留最简单直观的程序执行逻辑**，禁止堆砌繁琐权限层、空壳抽象、无用配置或过度防御校验。
+   - 本系统为个人自用，不是公司/实验室高安全合规场景；收敛前必做一次“是否过度设计”自查，优先保留简单直观的程序执行逻辑，禁止堆砌繁琐鉴权、空壳抽象和无用配置。
 """
 
 
@@ -534,24 +1011,21 @@ def _plugin_skill_markdown(bridge_script_str: str) -> str:
     return f"""---
 name: ai-peer-subagents
 description: >-
-  Delegate analysis, training diagnostics, independent second-opinion reviews,
-  and multi-turn discussions to local terminal AI colleagues (default Codex CLI
-  gpt-6.3-astra with max reasoning effort via 127.0.0.1:7899, plus Claude CLI
-  / ai-tools.json peers). Use when the user asks to work with Codex, run
-  cross-AI review, or collaborate with another local AI CLI.
+  Permanent 1-to-1 bound local AI terminal colleagues (default Codex CLI
+  gpt-6.3-astra with max reasoning effort via 127.0.0.1:7899, named
+  <agy_title>-agy同事版) plus Claude/DSH peers. Use whenever the user asks to
+  talk to, review with, or collaborate with Codex across turns.
 ---
 
-# Cross-AI Terminal Colleague Skill
+# Cross-AI Bound Colleague Skill
 
-## Primary Tools (MCP)
-- `peer_ai_status`: Inspect available local AI peers (`codex`, `claude`, `dsh`) and proxy reachability.
-- `peer_ai_ask`: Ask a peer AI (`peer="codex"`, `model="gpt-6.3-astra"`, `reasoning_effort="max"`). Save returned `session_id` to continue the same colleague thread cleanly across inspection -> discussion -> post-edit review.
-- `peer_ai_codex_review`: Run `codex exec review` on a workspace.
+## Core Rule: 1-to-1 Permanent Binding (`<对话名称>-agy同事版`)
+- Always pass `agy_conversation_id` (from `<user_information>` `Conversation ID`) to `peer_ai_ask`.
+- Do NOT pass `new_session=true` or create new Codex sessions unless the user explicitly asks to start a brand-new conversation.
+- Use `peer_ai_binding(action="status")` to check the bound `session_id` / `<对话名称>-agy同事版` title, or `action="open_window"` to pop out the bound independent Codex terminal window.
 
-## CLI Fallback (Single Clean Command)
-- Write long prompts via `write_file` to a temporary UTF-8 file first, then run:
-  `{_find_python_for_mcp()} -X utf8 {bridge_script_str} --cli --peer codex --workdir <DIR> --prompt-file <FILE>`
-- Pass `--session-id <UUID>` to resume the previous Codex colleague turn.
+## CLI Fallback (Clean Single Command)
+- `{_find_python_for_mcp()} -X utf8 {bridge_script_str} --cli --peer codex --agy-conversation-id <ConversationID> --workdir <DIR> --prompt-file <FILE>`
 """
 
 
@@ -566,7 +1040,6 @@ def install_agy_integration(
     gemini_cfg_dir = home / ".gemini" / "config"
     gemini_cfg_dir.mkdir(parents=True, exist_ok=True)
 
-    # Prefer the deployed global-rules path inside user_home if it exists; else this script.
     deployed_script = home / ".ai-global-rules" / "tools" / "agy_peer_subagent.py"
     if bridge_script is not None:
         script_path = Path(bridge_script).resolve()
@@ -608,7 +1081,6 @@ def install_agy_integration(
         }
         proxy_display = eff_proxy
 
-    # 1) Update mcp_config.json (preserving other MCP servers, deduplicating legacy codex-63-max)
     mcp_cfg_path = gemini_cfg_dir / "mcp_config.json"
     mcp_data: dict[str, Any] = {}
     if mcp_cfg_path.is_file():
@@ -632,7 +1104,6 @@ def install_agy_integration(
     mcp_data["mcpServers"] = servers
     mcp_cfg_path.write_text(json.dumps(mcp_data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
-    # 2) Write global plugin bundle under ~/.gemini/config/plugins/ai-peer-subagents/
     legacy_plugin_dir = gemini_cfg_dir / "plugins" / LEGACY_PLUGIN_NAME
     if legacy_plugin_dir.is_dir():
         shutil.rmtree(legacy_plugin_dir, ignore_errors=True)
@@ -644,8 +1115,8 @@ def install_agy_integration(
         json.dumps(
             {
                 "name": PLUGIN_NAME,
-                "version": "1.0.0",
-                "description": "Global multi-AI terminal colleague subagent bridge (Codex 6.3 max / Claude / DSH).",
+                "version": "1.1.0",
+                "description": "Permanent 1-to-1 bound multi-AI terminal colleague subagent bridge (<title>-agy同事版).",
             },
             ensure_ascii=False,
             indent=2,
@@ -653,16 +1124,9 @@ def install_agy_integration(
         + "\n",
         encoding="utf-8",
     )
-    (plugin_dir / "rules" / "AGENTS.md").write_text(
-        _plugin_rules_markdown(script_str, proxy_display),
-        encoding="utf-8",
-    )
-    (plugin_dir / "skills" / PLUGIN_NAME / "SKILL.md").write_text(
-        _plugin_skill_markdown(script_str),
-        encoding="utf-8",
-    )
+    (plugin_dir / "rules" / "AGENTS.md").write_text(_plugin_rules_markdown(script_str, proxy_display), encoding="utf-8")
+    (plugin_dir / "skills" / PLUGIN_NAME / "SKILL.md").write_text(_plugin_skill_markdown(script_str), encoding="utf-8")
 
-    # 3) Enable plugin in ~/.gemini/config/config.json (preserving existing keys/plugins)
     cfg_json_path = gemini_cfg_dir / "config.json"
     cfg_data: dict[str, Any] = {}
     if cfg_json_path.is_file():
@@ -746,9 +1210,24 @@ def _shared_ask_schema() -> dict[str, Any]:
             },
             "prompt": {"type": "string", "description": "Prompt / task instructions."},
             "workdir": {"type": "string", "description": "Working directory path (-C / cwd)."},
+            "agy_conversation_id": {
+                "type": "string",
+                "description": (
+                    "Current Antigravity Conversation ID so this call automatically reuses the bound "
+                    "1-to-1 independent Codex conversation (<title>-agy同事版)."
+                ),
+            },
+            "agy_title": {
+                "type": "string",
+                "description": "Optional current agy conversation title override (suffix '-agy同事版' added automatically).",
+            },
             "session_id": {
                 "type": "string",
-                "description": "Optional previous colleague session_id to continue the same conversation.",
+                "description": "Optional explicit colleague session_id (normally auto-resolved from 1-to-1 binding).",
+            },
+            "new_session": {
+                "type": "boolean",
+                "description": "Only set true if the user explicitly asked to start a brand-new colleague conversation.",
             },
             "model": {"type": "string", "description": "Model slug (default: gpt-6.3-astra for codex)."},
             "reasoning_effort": {
@@ -764,7 +1243,7 @@ def _shared_ask_schema() -> dict[str, Any]:
             "proxy_url": {"type": "string", "description": "Proxy URL (default: http://127.0.0.1:7899)."},
             "direct": {"type": "boolean", "description": "Set true to bypass proxy."},
             "images": {"type": "array", "items": {"type": "string"}, "description": "Optional image files."},
-            "ephemeral": {"type": "boolean", "description": "Skip persisting Codex rollout session."},
+            "ephemeral": {"type": "boolean", "description": "Ignored on managed bound conversations so history persists."},
             "timeout_sec": {"type": "integer", "description": "Timeout seconds (default: 900)."},
         },
         "required": ["prompt"],
@@ -785,14 +1264,42 @@ def _shared_review_schema() -> dict[str, Any]:
     }
 
 
+def _binding_schema() -> dict[str, Any]:
+    return {
+        "type": "object",
+        "properties": {
+            "action": {
+                "type": "string",
+                "enum": ["status", "bind", "sync_title", "open_window", "reset"],
+                "description": "Binding action (default: status). Never call reset unless user asks.",
+            },
+            "agy_conversation_id": {"type": "string", "description": "Target Antigravity Conversation ID."},
+            "agy_title": {"type": "string", "description": "Optional title override (<title>-agy同事版)."},
+            "peer": {"type": "string", "enum": ["codex", "claude"], "description": "Colleague AI id (default: codex)."},
+            "session_id": {"type": "string", "description": "Existing Codex/Claude session UUID when action='bind'."},
+            "workdir": {"type": "string", "description": "Workspace directory."},
+            "proxy_url": {"type": "string", "description": "Proxy URL when opening window (default 7899)."},
+            "direct": {"type": "boolean", "description": "Bypass proxy when opening window."},
+        },
+    }
+
+
 TOOLS_SCHEMA: list[dict[str, Any]] = [
     {
         "name": "peer_ai_ask",
         "description": (
-            "Ask a local terminal AI colleague (default Codex gpt-6.3-astra / max via http://127.0.0.1:7899, "
-            "or Claude / DSH) to inspect, diagnose, review, or discuss. Returns session_id for multi-turn continuity."
+            "Ask your permanently bound local AI colleague (default Codex gpt-6.3-astra / max via http://127.0.0.1:7899, "
+            "named '<agy_title>-agy同事版'). Automatically reuses the 1-to-1 bound session for this conversation."
         ),
         "inputSchema": _shared_ask_schema(),
+    },
+    {
+        "name": "peer_ai_binding",
+        "description": (
+            "Inspect, sync title ('<agy_title>-agy同事版'), pop out in a standalone terminal window ('open_window'), "
+            "bind, or reset the 1-to-1 Codex/Claude conversation bound to this agy conversation."
+        ),
+        "inputSchema": _binding_schema(),
     },
     {
         "name": "peer_ai_codex_review",
@@ -801,13 +1308,15 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
     },
     {
         "name": "peer_ai_status",
-        "description": "Inspect discovered local AI colleagues (codex/claude/dsh) and 7899 proxy status.",
-        "inputSchema": {"type": "object", "properties": {}},
+        "description": "Inspect discovered local AI colleagues (codex/claude/dsh), 7899 proxy reachability, and current 1-to-1 binding.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"agy_conversation_id": {"type": "string"}, "workdir": {"type": "string"}},
+        },
     },
-    # Backward-compatible aliases so prompts referencing old tool names also work seamlessly.
     {
         "name": "codex_63_max_exec",
-        "description": "Alias for peer_ai_ask defaulting to local Codex gpt-6.3-astra (max).",
+        "description": "Alias for peer_ai_ask defaulting to permanently bound Codex gpt-6.3-astra (max).",
         "inputSchema": _shared_ask_schema(),
     },
     {
@@ -883,7 +1392,7 @@ def serve_mcp() -> int:
                 result = {
                     "protocolVersion": str(params.get("protocolVersion") or "2024-11-05"),
                     "capabilities": {"tools": {"listChanged": False}},
-                    "serverInfo": {"name": PLUGIN_NAME, "version": "1.0.0"},
+                    "serverInfo": {"name": PLUGIN_NAME, "version": "1.1.0"},
                 }
             elif method == "ping":
                 result = {}
@@ -893,7 +1402,25 @@ def serve_mcp() -> int:
                 tname = str(params.get("name") or "")
                 targs = params.get("arguments") or {}
                 if tname in ("peer_ai_status", "codex_63_max_status"):
-                    out = run_peer_status()
+                    out = run_peer_status(
+                        agy_conversation_id=targs.get("agy_conversation_id"),
+                        workdir=targs.get("workdir"),
+                    )
+                    result = {
+                        "content": [{"type": "text", "text": json.dumps(out, ensure_ascii=False, indent=2)}],
+                        "isError": not out.get("ok", False),
+                    }
+                elif tname == "peer_ai_binding":
+                    out = manage_binding(
+                        action=str(targs.get("action") or "status"),
+                        agy_conversation_id=targs.get("agy_conversation_id"),
+                        agy_title=targs.get("agy_title"),
+                        peer=str(targs.get("peer") or "codex"),
+                        session_id=targs.get("session_id"),
+                        workdir=targs.get("workdir"),
+                        proxy_url=targs.get("proxy_url"),
+                        direct=bool(targs.get("direct", False)),
+                    )
                     result = {
                         "content": [{"type": "text", "text": json.dumps(out, ensure_ascii=False, indent=2)}],
                         "isError": not out.get("ok", False),
@@ -904,6 +1431,9 @@ def serve_mcp() -> int:
                         prompt=str(targs.get("prompt") or ""),
                         workdir=targs.get("workdir"),
                         session_id=targs.get("session_id"),
+                        agy_conversation_id=targs.get("agy_conversation_id"),
+                        agy_title=targs.get("agy_title"),
+                        new_session=bool(targs.get("new_session", False)),
                         model=str(targs.get("model") or DEFAULT_CODEX_MODEL),
                         reasoning_effort=str(targs.get("reasoning_effort") or DEFAULT_CODEX_EFFORT),
                         sandbox=str(targs.get("sandbox") or "workspace-write"),
@@ -914,9 +1444,10 @@ def serve_mcp() -> int:
                         timeout_sec=int(targs.get("timeout_sec") or 900),
                     )
                     header = (
-                        f"[peer={out['peer']} model={out['model']} effort={out['reasoning_effort']} "
-                        f"session_id={out.get('session_id') or '-'} proxy={out.get('proxy_url') or 'direct'} "
-                        f"rc={out['returncode']}]\n"
+                        f"[peer={out['peer']} thread={out.get('thread_name')} model={out['model']} "
+                        f"effort={out['reasoning_effort']} session_id={out.get('session_id') or '-'} "
+                        f"reused={out.get('reused_binding')} turn={out.get('turn_count', '-')} "
+                        f"proxy={out.get('proxy_url') or 'direct'} rc={out['returncode']}]\n"
                     )
                     body = out["reply"] or out["stderr_tail"] or "(empty output)"
                     result = {"content": [{"type": "text", "text": header + body}], "isError": not out["ok"]}
@@ -966,6 +1497,9 @@ def serve_mcp() -> int:
 
 
 def run_self_test() -> int:
+    assert format_colleague_thread_name("人机验证") == "人机验证-agy同事版"
+    assert format_colleague_thread_name("人机验证-agy同事版") == "人机验证-agy同事版"
+
     with tempfile.TemporaryDirectory(prefix="agy_peer_test_") as td:
         fake_home = Path(td)
         res_in = install_agy_integration(
@@ -980,16 +1514,32 @@ def run_self_test() -> int:
         assert LEGACY_PLUGIN_NAME not in mcp_json["mcpServers"]
         assert mcp_json["mcpServers"][PLUGIN_NAME]["env"]["HTTP_PROXY"] == DEFAULT_PROXY_URL
         assert cfg_json["plugins"][PLUGIN_NAME]["enabled"] is True
-        assert (Path(res_in["plugin_dir"]) / "rules" / "AGENTS.md").is_file()
+        rules_txt = (Path(res_in["plugin_dir"]) / "rules" / "AGENTS.md").read_text(encoding="utf-8")
+        assert "-agy同事版" in rules_txt
         assert (Path(res_in["plugin_dir"]) / "skills" / PLUGIN_NAME / "SKILL.md").is_file()
+
+        # Verify 1-to-1 binding persistence & title sync survive --uninstall-agy
+        b_res = manage_binding(
+            action="bind",
+            agy_conversation_id="conv-test-1234",
+            agy_title="测试任务",
+            peer="codex",
+            session_id="00000000-0000-7000-8000-000000000001",
+            workdir=td,
+            user_home=fake_home,
+        )
+        assert b_res["binding"]["thread_name"] == "测试任务-agy同事版"
+        assert b_res["sync"]["index_updated"] is True
+        st_b = get_binding_status(agy_conversation_id="conv-test-1234", agy_title="测试任务", user_home=fake_home)
+        assert st_b["bound"] is True and st_b["binding"]["session_id"] == "00000000-0000-7000-8000-000000000001"
 
         res_out = uninstall_agy_integration(user_home=fake_home)
         assert not Path(res_in["plugin_dir"]).exists()
+        assert _bindings_file_path(fake_home).is_file(), "Bindings must survive uninstall!"
         mcp_after = json.loads(Path(res_in["mcp_config_path"]).read_text(encoding="utf-8"))
         assert PLUGIN_NAME not in mcp_after["mcpServers"]
         assert "mcp:" + PLUGIN_NAME in res_out["removed"]
 
-    # Subprocess MCP handshake check
     proc = subprocess.Popen(
         [sys.executable, "-X", "utf8", str(Path(__file__).resolve()), "--mcp"],
         stdin=subprocess.PIPE,
@@ -1011,24 +1561,33 @@ def run_self_test() -> int:
     replies = [json.loads(line) for line in out_bytes.decode("utf-8").splitlines() if line.strip()]
     assert len(replies) == 3
     names = [t["name"] for t in replies[1]["result"]["tools"]]
-    assert "peer_ai_ask" in names and "peer_ai_status" in names
+    for req_tool in ("peer_ai_ask", "peer_ai_binding", "peer_ai_codex_review", "peer_ai_status"):
+        assert req_tool in names, f"Missing {req_tool} in {names}"
     print("SELFTEST PASS")
     return 0
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Multi-AI terminal colleague subagent bridge for Antigravity (agy).")
+    parser = argparse.ArgumentParser(description="1-to-1 bound multi-AI terminal colleague bridge for Antigravity (agy).")
     parser.add_argument("--mcp", action="store_true", help="Run as stdio MCP server.")
-    parser.add_argument("--cli", action="store_true", help="Run one-shot CLI query.")
-    parser.add_argument("--status", action="store_true", help="Inspect available peer AIs and 7899 proxy status.")
+    parser.add_argument("--cli", action="store_true", help="Run one-shot colleague query (uses bound session by default).")
+    parser.add_argument("--status", action="store_true", help="Inspect available peer AIs, proxy, and current binding.")
+    parser.add_argument("--binding-info", action="store_true", help="Print 1-to-1 binding for current agy conversation.")
+    parser.add_argument("--bind-session", default=None, help="Bind current agy conversation to explicit session_id.")
+    parser.add_argument("--open-window", action="store_true", help="Open bound colleague session in standalone terminal.")
+    parser.add_argument("--sync-title", action="store_true", help="Sync bound Codex thread_name to <agy_title>-agy同事版.")
     parser.add_argument("--install-agy", action="store_true", help="Configure global agy MCP + plugin.")
     parser.add_argument("--uninstall-agy", action="store_true", help="Remove managed global agy MCP + plugin.")
     parser.add_argument("--self-test", action="store_true", help="Run built-in isolated self-test.")
-    parser.add_argument("--user-home", default=None, help="Target user home directory for --install-agy/--uninstall-agy.")
+    parser.add_argument("--user-home", default=None, help="Target user home directory.")
     parser.add_argument("--proxy-mode", default="auto", help="Proxy mode for --install-agy (auto/custom/direct).")
     parser.add_argument("--proxy-url", default="", help="Proxy URL for --install-agy.")
     parser.add_argument("--peer", default="codex", help="Peer AI id (codex, claude, dsh).")
-    parser.add_argument("--session-id", default=None, help="Resume existing colleague session_id.")
+    parser.add_argument("--agy-conversation-id", default=None, help="Explicit Antigravity Conversation ID.")
+    parser.add_argument("--agy-title", default=None, help="Explicit Antigravity conversation title.")
+    parser.add_argument("--session-id", default=None, help="Explicit colleague session_id override.")
+    parser.add_argument("--new-session", action="store_true", help="Create a brand-new bound colleague session.")
+    parser.add_argument("--unmanaged-ephemeral", action="store_true", help="Do not read/save 1-to-1 binding.")
     parser.add_argument("--review", action="store_true", help="Run codex exec review.")
     parser.add_argument("--workdir", default=None, help="Working directory.")
     parser.add_argument("--prompt", default="", help="Prompt text.")
@@ -1039,30 +1598,109 @@ def main() -> int:
     parser.add_argument("--proxy", default=None, help="Proxy URL override (default http://127.0.0.1:7899).")
     parser.add_argument("--direct", action="store_true", help="Disable proxy for this call.")
     parser.add_argument("--image", action="append", default=[], help="Image file paths.")
-    parser.add_argument("--ephemeral", action="store_true", help="Pass --ephemeral to codex.")
+    parser.add_argument("--ephemeral", action="store_true", help="Pass --ephemeral (only with --unmanaged-ephemeral).")
     parser.add_argument("--base", default=None, help="Base branch for --review.")
     parser.add_argument("--timeout-sec", type=int, default=900, help="Subprocess timeout seconds.")
     parser.add_argument("--json", action="store_true", help="JSON output.")
     args = parser.parse_args()
 
+    uh = Path(args.user_home) if args.user_home else None
     if args.mcp:
         return serve_mcp()
     if args.self_test:
         return run_self_test()
     if args.install_agy:
-        res = install_agy_integration(
-            user_home=Path(args.user_home) if args.user_home else None,
-            proxy_mode=args.proxy_mode,
-            proxy_url=args.proxy_url,
+        print(
+            json.dumps(
+                install_agy_integration(user_home=uh, proxy_mode=args.proxy_mode, proxy_url=args.proxy_url),
+                ensure_ascii=False,
+                indent=2,
+            )
         )
-        print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0
     if args.uninstall_agy:
-        res = uninstall_agy_integration(user_home=Path(args.user_home) if args.user_home else None)
-        print(json.dumps(res, ensure_ascii=False, indent=2))
+        print(json.dumps(uninstall_agy_integration(user_home=uh), ensure_ascii=False, indent=2))
+        return 0
+    if args.binding_info:
+        print(
+            json.dumps(
+                get_binding_status(
+                    agy_conversation_id=args.agy_conversation_id,
+                    agy_title=args.agy_title,
+                    peer=args.peer,
+                    workdir=args.workdir,
+                    user_home=uh,
+                ),
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return 0
+    if args.bind_session:
+        print(
+            json.dumps(
+                manage_binding(
+                    action="bind",
+                    agy_conversation_id=args.agy_conversation_id,
+                    agy_title=args.agy_title,
+                    peer=args.peer,
+                    session_id=args.bind_session,
+                    workdir=args.workdir,
+                    user_home=uh,
+                ),
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return 0
+    if args.sync_title:
+        print(
+            json.dumps(
+                manage_binding(
+                    action="sync_title",
+                    agy_conversation_id=args.agy_conversation_id,
+                    agy_title=args.agy_title,
+                    peer=args.peer,
+                    workdir=args.workdir,
+                    user_home=uh,
+                ),
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return 0
+    if args.open_window:
+        print(
+            json.dumps(
+                manage_binding(
+                    action="open_window",
+                    agy_conversation_id=args.agy_conversation_id,
+                    agy_title=args.agy_title,
+                    peer=args.peer,
+                    workdir=args.workdir,
+                    proxy_url=args.proxy,
+                    direct=args.direct,
+                    user_home=uh,
+                ),
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
         return 0
     if args.status:
-        print(json.dumps(run_peer_status(proxy_url=args.proxy, direct=args.direct), ensure_ascii=False, indent=2))
+        print(
+            json.dumps(
+                run_peer_status(
+                    proxy_url=args.proxy,
+                    direct=args.direct,
+                    agy_conversation_id=args.agy_conversation_id,
+                    agy_title=args.agy_title,
+                    workdir=args.workdir,
+                ),
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
         return 0
 
     eff_prompt = args.prompt
@@ -1074,6 +1712,10 @@ def main() -> int:
         prompt=eff_prompt,
         workdir=args.workdir,
         session_id=args.session_id,
+        agy_conversation_id=args.agy_conversation_id,
+        agy_title=args.agy_title,
+        new_session=args.new_session,
+        unmanaged_ephemeral=args.unmanaged_ephemeral,
         model=args.model,
         reasoning_effort=args.effort,
         sandbox=args.sandbox,
@@ -1084,14 +1726,16 @@ def main() -> int:
         proxy_url=args.proxy,
         direct=args.direct,
         timeout_sec=args.timeout_sec,
+        user_home=uh,
     )
     if args.json:
         print(json.dumps(out, ensure_ascii=False, indent=2))
     else:
         print(
-            f"[peer={out['peer']} model={out['model']} effort={out['reasoning_effort']} "
-            f"session_id={out.get('session_id') or '-'} proxy={out.get('proxy_url') or 'direct'} "
-            f"rc={out['returncode']}]"
+            f"[peer={out['peer']} thread={out.get('thread_name')} model={out['model']} "
+            f"effort={out['reasoning_effort']} session_id={out.get('session_id') or '-'} "
+            f"reused={out.get('reused_binding')} turn={out.get('turn_count', '-')} "
+            f"proxy={out.get('proxy_url') or 'direct'} rc={out['returncode']}]"
         )
         if out["reply"]:
             print(out["reply"])
