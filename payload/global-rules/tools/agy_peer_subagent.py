@@ -1202,7 +1202,9 @@ def _run_codex_colleague(
             ]
             if ephemeral:
                 args.append("--ephemeral")
-            if sandbox == "danger-full-access":
+            if sandbox in ("read-only", "workspace-write"):
+                args.extend(["-c", f'sandbox_mode="{sandbox}"'])
+            elif sandbox == "danger-full-access":
                 args.append("--dangerously-bypass-approvals-and-sandbox")
             for img in images or []:
                 if img:
