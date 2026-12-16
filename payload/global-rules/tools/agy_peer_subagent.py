@@ -186,6 +186,145 @@ def _save_bindings(data: dict[str, Any], user_home: Path | None = None) -> Path:
     return path
 
 
+def _codex_session_usable(session_id: str, user_home: Path | None = None) -> bool:
+    sid = (session_id or "").strip()
+    if not sid:
+        return False
+    ch = _codex_home(user_home)
+    sqlite_path = ch / "state_5.sqlite"
+    sessions_dir = ch / "sessions"
+
+    if sqlite_path.is_file():
+        con = None
+        try:
+            uri = f"file:{sqlite_path.as_posix()}?mode=ro"
+            con = sqlite3.connect(uri, uri=True, timeout=2.0)
+            row = con.execute(
+                "SELECT rollout_path, COALESCE(archived, 0) FROM threads WHERE id = ?",
+                (sid,),
+            ).fetchone()
+            if row is not None:
+                if int(row[1] or 0) != 0:
+                    return False
+                rollout = str(row[0] or "").strip()
+                if rollout:
+                    return Path(rollout).is_file()
+                return True
+        except Exception:
+            pass
+        finally:
+            if con is not None:
+                try:
+                    con.close()
+                except Exception:
+                    pass
+        if sessions_dir.is_dir():
+            return any(sessions_dir.rglob(f"*{sid}*.jsonl"))
+        return False
+
+    if sessions_dir.is_dir():
+        return any(sessions_dir.rglob(f"*{sid}*.jsonl"))
+
+    return True
+
+
+def _find_existing_codex_session_by_thread_name(
+    thread_name: str,
+    user_home: Path | None = None,
+) -> str | None:
+    want = (thread_name or "").strip()
+    if not want:
+        return None
+    ch = _codex_home(user_home)
+    sqlite_path = ch / "state_5.sqlite"
+    idx_path = ch / "session_index.jsonl"
+
+    if sqlite_path.is_file():
+        con = None
+        try:
+            uri = f"file:{sqlite_path.as_posix()}?mode=ro"
+            con = sqlite3.connect(uri, uri=True, timeout=2.0)
+            rows = con.execute(
+                """
+                SELECT id
+                FROM threads
+                WHERE COALESCE(archived, 0) = 0
+                  AND (TRIM(COALESCE(name, '')) = ? OR TRIM(COALESCE(title, '')) = ?)
+                ORDER BY updated_at DESC
+                """,
+                (want, want),
+            ).fetchall()
+            for (cand_id,) in rows:
+                sid = str(cand_id or "").strip()
+                if sid and _codex_session_usable(sid, user_home=user_home):
+                    return sid
+        except Exception:
+            pass
+        finally:
+            if con is not None:
+                try:
+                    con.close()
+                except Exception:
+                    pass
+
+    if idx_path.is_file():
+        latest: dict[str, tuple[str, str, int]] = {}
+        try:
+            for lidx, raw_line in enumerate(idx_path.read_text(encoding="utf-8", errors="replace").splitlines()):
+                line = raw_line.strip()
+                if not line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                except Exception:
+                    continue
+                if isinstance(obj, dict):
+                    sid = str(obj.get("id") or "").strip()
+                    tname = str(obj.get("thread_name") or "").strip()
+                    upd = str(obj.get("updated_at") or "").strip()
+                    if sid:
+                        latest[sid] = (tname, upd, lidx)
+        except Exception:
+            latest = {}
+
+        candidates = [
+            (upd, lidx, sid)
+            for sid, (tname, upd, lidx) in latest.items()
+            if tname == want
+        ]
+        candidates.sort(reverse=True)
+
+        con = None
+        try:
+            if sqlite_path.is_file() and candidates:
+                uri = f"file:{sqlite_path.as_posix()}?mode=ro"
+                con = sqlite3.connect(uri, uri=True, timeout=2.0)
+            for _, _, sid in candidates:
+                if con is not None:
+                    row = con.execute(
+                        "SELECT COALESCE(archived, 0), TRIM(COALESCE(name, '')) FROM threads WHERE id = ?",
+                        (sid,),
+                    ).fetchone()
+                    if row is not None:
+                        if int(row[0] or 0) != 0:
+                            continue
+                        db_name = str(row[1] or "")
+                        if db_name and db_name != want:
+                            continue
+                if _codex_session_usable(sid, user_home=user_home):
+                    return sid
+        except Exception:
+            pass
+        finally:
+            if con is not None:
+                try:
+                    con.close()
+                except Exception:
+                    pass
+
+    return None
+
+
 def _sync_codex_session_title(
     *,
     session_id: str,
@@ -235,7 +374,7 @@ def _sync_codex_session_title(
                 """
                 UPDATE threads
                 SET name = ?,
-                    title = CASE WHEN COALESCE(title, '') = '' OR source = 'exec' THEN ? ELSE title END,
+                    title = ?,
                     source = CASE WHEN source = 'exec' THEN 'cli' ELSE source END,
                     thread_source = CASE WHEN COALESCE(thread_source, '') = '' THEN 'user' ELSE thread_source END
                 WHERE id = ?
@@ -261,6 +400,32 @@ def _sync_codex_session_title(
         "sqlite_updated": sqlite_updated,
         **({"sqlite_error": sqlite_err} if sqlite_err else {}),
     }
+
+
+def _resolve_colleague_session(
+    root_id: str,
+    thread_name: str,
+    pid: str,
+    user_home: Path | None = None,
+) -> tuple[str | None, str, dict[str, Any] | None]:
+    bdata = _load_bindings(user_home)
+    prev = ((bdata.get("bindings") or {}).get(root_id) or {}).get(pid)
+    prev_sid = str(prev.get("session_id") or "").strip() if isinstance(prev, dict) else ""
+    prev_valid = bool(prev_sid) and (pid != "codex" or _codex_session_usable(prev_sid, user_home=user_home))
+
+    if prev_valid:
+        if pid == "codex" and str(prev.get("thread_name") or "").strip() != thread_name:
+            existing_by_name = _find_existing_codex_session_by_thread_name(thread_name, user_home=user_home)
+            if existing_by_name and existing_by_name != prev_sid:
+                return existing_by_name, "matched_existing_by_name", prev
+        return prev_sid, "reused_binding", prev
+
+    if pid == "codex":
+        existing_by_name = _find_existing_codex_session_by_thread_name(thread_name, user_home=user_home)
+        if existing_by_name:
+            return existing_by_name, "matched_existing_by_name", prev if isinstance(prev, dict) else None
+
+    return None, "auto_create", None
 
 
 def _record_binding(
@@ -312,19 +477,34 @@ def get_binding_status(
         workdir=workdir,
         user_home=user_home,
     )
-    data = _load_bindings(user_home)
-    conv_entry = (data.get("bindings") or {}).get(root_id) or {}
     pid = (peer or "codex").strip().lower()
-    rec = conv_entry.get(pid)
-    sid = str(rec.get("session_id") or "") if isinstance(rec, dict) else ""
+    resolved_sid, resolution, rec = _resolve_colleague_session(
+        root_id,
+        thread_name,
+        pid,
+        user_home=user_home,
+    )
+    sid = str(resolved_sid or "")
+    out_binding = rec
+    if resolved_sid and (not isinstance(rec, dict) or str(rec.get("session_id") or "") != resolved_sid):
+        out_binding = {
+            "agy_conversation_id": root_id,
+            "peer": pid,
+            "session_id": resolved_sid,
+            "thread_name": thread_name,
+            "resolution": resolution,
+        }
+    elif not resolved_sid:
+        out_binding = None
     resume_cmd = f"codex resume {sid}" if (pid == "codex" and sid) else (f"claude --resume {sid}" if (pid == "claude" and sid) else "")
     return {
         "ok": True,
         "bound": bool(sid),
+        "resolution": resolution,
         "agy_conversation_id": root_id,
         "expected_thread_name": thread_name,
         "peer": pid,
-        "binding": rec,
+        "binding": out_binding,
         "resume_command": resume_cmd,
         "bindings_path": str(_bindings_file_path(user_home)),
     }
@@ -897,16 +1077,20 @@ def run_peer_ask(
         user_home=user_home,
     )
 
-    eff_sid = (session_id or "").strip() or None
+    explicit_sid = (session_id or "").strip() or None
     eff_ephemeral = bool(ephemeral) if unmanaged_ephemeral else False
+    eff_sid: str | None = explicit_sid
     reused_binding = False
+    resolution = "explicit_session_id" if explicit_sid else ("new_session" if new_session else "unmanaged")
 
-    if not review and not unmanaged_ephemeral and not new_session and not eff_sid:
-        bdata = _load_bindings(user_home)
-        prev = ((bdata.get("bindings") or {}).get(root_id) or {}).get(pid)
-        if isinstance(prev, dict) and prev.get("session_id"):
-            eff_sid = str(prev["session_id"]).strip()
-            reused_binding = True
+    if not review and not unmanaged_ephemeral and not new_session and not explicit_sid:
+        eff_sid, resolution, _ = _resolve_colleague_session(
+            root_id,
+            thread_name,
+            pid,
+            user_home=user_home,
+        )
+        reused_binding = eff_sid is not None
 
     if pid == "codex" or review:
         out = _run_codex_colleague(
@@ -925,6 +1109,33 @@ def run_peer_ask(
             timeout_sec=timeout_sec,
             mark_cli_thread=(not review and not unmanaged_ephemeral and not eff_sid),
         )
+        if (
+            not review
+            and not unmanaged_ephemeral
+            and not explicit_sid
+            and eff_sid is not None
+            and not out.get("ok")
+        ):
+            err_low = (out.get("stderr_tail") or "").lower()
+            if any(tok in err_low for tok in ("not found", "no rollout", "no session", "does not exist", "missing rollout")):
+                out = _run_codex_colleague(
+                    prompt=prompt,
+                    workdir=eff_cwd,
+                    session_id=None,
+                    model=model,
+                    reasoning_effort=reasoning_effort,
+                    sandbox=sandbox,
+                    images=images,
+                    ephemeral=eff_ephemeral,
+                    review=False,
+                    review_base=None,
+                    env=env,
+                    eff_proxy=eff_proxy,
+                    timeout_sec=timeout_sec,
+                    mark_cli_thread=True,
+                )
+                reused_binding = False
+                resolution = "auto_created_after_missing"
     elif pid == "claude":
         out = _run_claude_colleague(
             prompt=prompt,
@@ -948,6 +1159,7 @@ def run_peer_ask(
     out["agy_conversation_id"] = root_id
     out["thread_name"] = thread_name
     out["reused_binding"] = reused_binding
+    out["resolution"] = "auto_created" if (not reused_binding and resolution == "auto_create") else resolution
 
     returned_sid = str(out.get("session_id") or "").strip()
     if not review and not unmanaged_ephemeral and returned_sid and out.get("ok"):
@@ -987,7 +1199,7 @@ def _plugin_rules_markdown(bridge_script_str: str, proxy_display: str) -> str:
 
 1. **每个 `agy` 对话与一个独立的长期 Codex 对话 1 对 1 永久绑定（名称 `<当前对话名称>-agy同事版`）**：
    - 全局 MCP 服务 `ai-peer-subagents`（`~/.gemini/config/mcp_config.json`）已接入本机终端 AI（全部经本地 **`{proxy_display}`**），并由 `~/.gemini/config/peer_session_bindings.json` 持久保存当前 `agy` 对话与独立 Codex 会话的一一绑定关系。
-   - 该 Codex 对话同步写入 Codex 正式会话列表，标题与当前 `agy` 对话保持一致并固定加后缀 **`-agy同事版`**（例如 `人机验证-agy同事版`），重启或独立窗口 `codex resume <session_id>` 均长期有效。
+   - 该 Codex 对话同步写入 Codex 正式会话列表，对话框名称与当前 `agy` 对话严格保持一致并固定加后缀 **`-agy同事版`**（例如 `人机验证-agy同事版`）。调用时**若 Codex 中已有同名 `<当前对话名称>-agy同事版` 对话则自动查找并调用续接，若没有则自动创建**并持久绑定（`~/.gemini/config/peer_session_bindings.json`），`agy` 对话改名时自动同步或匹配同名同事对话；重启或独立窗口 `codex resume <session_id>` 均长期有效。
    - **严禁每次新建 Codex 对话**：调用 `peer_ai_ask` 时**务必传入当前 `<user_information>` 中的 `Conversation ID` 作为 `agy_conversation_id`**，桥接会自动续接同一个绑定好的 `session_id`。**绝对禁止传 `new_session=true`**，除非用户在当轮明确指示「新开一个 Codex 对话 / 重建绑定」。
    - **可用工具**：
      - **`peer_ai_ask`**（兼容别名 `codex_63_max_exec`）：默认 `peer="codex"`、`model="gpt-6.3-astra"`、`reasoning_effort="max"`（也支持 `peer="claude"`），自动续接本对话绑定的同事窗口。
@@ -1021,6 +1233,7 @@ description: >-
 
 ## Core Rule: 1-to-1 Permanent Binding (`<对话名称>-agy同事版`)
 - Always pass `agy_conversation_id` (from `<user_information>` `Conversation ID`) to `peer_ai_ask`.
+- The colleague thread name is always synchronized to `<agy_title>-agy同事版`: if a usable Codex thread with that exact name already exists, it is automatically discovered and resumed; otherwise it is automatically created and permanently bound.
 - Do NOT pass `new_session=true` or create new Codex sessions unless the user explicitly asks to start a brand-new conversation.
 - Use `peer_ai_binding(action="status")` to check the bound `session_id` / `<对话名称>-agy同事版` title, or `action="open_window"` to pop out the bound independent Codex terminal window.
 
@@ -1446,8 +1659,8 @@ def serve_mcp() -> int:
                     header = (
                         f"[peer={out['peer']} thread={out.get('thread_name')} model={out['model']} "
                         f"effort={out['reasoning_effort']} session_id={out.get('session_id') or '-'} "
-                        f"reused={out.get('reused_binding')} turn={out.get('turn_count', '-')} "
-                        f"proxy={out.get('proxy_url') or 'direct'} rc={out['returncode']}]\n"
+                        f"reused={out.get('reused_binding')} resolution={out.get('resolution', '-')} "
+                        f"turn={out.get('turn_count', '-')} proxy={out.get('proxy_url') or 'direct'} rc={out['returncode']}]\n"
                     )
                     body = out["reply"] or out["stderr_tail"] or "(empty output)"
                     result = {"content": [{"type": "text", "text": header + body}], "isError": not out["ok"]}
@@ -1532,6 +1745,26 @@ def run_self_test() -> int:
         assert b_res["sync"]["index_updated"] is True
         st_b = get_binding_status(agy_conversation_id="conv-test-1234", agy_title="测试任务", user_home=fake_home)
         assert st_b["bound"] is True and st_b["binding"]["session_id"] == "00000000-0000-7000-8000-000000000001"
+
+        # Verify auto-discovery by <title>-agy同事版 even without an entry in peer_session_bindings.json
+        rollout_dir = fake_home / ".codex" / "sessions" / "2026" / "12" / "17"
+        rollout_dir.mkdir(parents=True, exist_ok=True)
+        existing_sid = "00000000-0000-7000-8000-000000000099"
+        existing_rollout = rollout_dir / f"rollout-test-{existing_sid}.jsonl"
+        existing_rollout.write_text('{"type":"session_meta"}\n', encoding="utf-8")
+        idx_file = fake_home / ".codex" / "session_index.jsonl"
+        with idx_file.open("a", encoding="utf-8", newline="\n") as fh:
+            fh.write(json.dumps({"id": existing_sid, "thread_name": "已有项目-agy同事版", "updated_at": "2026-12-17T00:00:00Z"}, ensure_ascii=False) + "\n")
+        st_auto = get_binding_status(agy_conversation_id="brand-new-conv", agy_title="已有项目", user_home=fake_home)
+        assert st_auto["bound"] is True
+        assert st_auto["resolution"] == "matched_existing_by_name"
+        assert st_auto["binding"]["session_id"] == existing_sid
+
+        existing_rollout.unlink()
+        assert _codex_session_usable(existing_sid, user_home=fake_home) is False
+        st_missing = get_binding_status(agy_conversation_id="brand-new-conv", agy_title="已有项目", user_home=fake_home)
+        assert st_missing["bound"] is False
+        assert st_missing["resolution"] == "auto_create"
 
         res_out = uninstall_agy_integration(user_home=fake_home)
         assert not Path(res_in["plugin_dir"]).exists()

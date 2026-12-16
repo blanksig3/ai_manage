@@ -42,5 +42,5 @@ source: 2026-09-02 通用合并版
 
 ## Antigravity 单例看门狗与跨 AI 同事子代理
 
-- `tools/agy_peer_subagent.py` 负责让 Antigravity (`agy`) 的每个对话与一个独立的 Codex (`gpt-6.3-astra / max`) 对话 1 对 1 永久绑定（名称自动同步为 `<当前对话名称>-agy同事版`，默认自动续接不新建，也可通过 `peer_ai_binding` / `codex resume` 打开独立窗口），默认继承 `7899` 本地代理或直连，并遵循“个人自用、禁止过度设计”规则。
+- `tools/agy_peer_subagent.py` 负责让 Antigravity (`agy`) 的每个对话与一个独立的 Codex (`gpt-6.3-astra / max`) 对话 1 对 1 永久绑定（名称严格保持为 `<当前对话名称>-agy同事版`，按名称自动查找已有对话并调用、没有则自动创建并同步标题，也可通过 `peer_ai_binding` / `codex resume` 打开独立窗口），默认继承 `7899` 本地代理或直连，并遵循“个人自用、禁止过度设计”规则。
 - `tools/agy_watchdog.py` 负责 Antigravity (`agy`) 的多窗口单实例防闪退守护。右键启动器选 `4`（Antigravity）并选完代理或直连、确认 `agy.exe` 正常拉起后，自动在独立终端窗口启动单例看门狗；已有看门狗在守护时不重复开窗。看门狗只对真实闪退的对话按原对话或新窗口恢复，当所有 Antigravity 窗口正常关闭后，看门狗终端自动正常退出。
