@@ -1,0 +1,9 @@
+{
+  "name": "visual-explainer",
+  "version": "0.16.0",
+  "description": "Generate self-contained HTML visual explanations for diagrams, diff reviews, plan reviews, slides, and data tables.",
+  "author": {
+    "name": "nicobailon"
+  },
+  "repository": "https://github.com/nicobailon/visual-explainer"
+}

@@ -1,6 +1,6 @@
 # AI 全局规则 + 右键启动（Windows 便携版）
 
-当前版本：**0.0.7**（见 VERSION）。
+当前版本：**0.0.8**（见 VERSION）。
 
 这是一份可交给其他 Windows 用户使用的独立安装包，包含：
 
@@ -9,6 +9,7 @@
 - Claude Code / Codex / Grok / Antigravity / DeepSeek (DSH) 与直连 / 7899 代理选择；
 - Antigravity 全局跨 AI 同事子代理 1 对 1 长期绑定与可视化终端联动：每个 `agy` 对话与一个独立持久的 Codex 对话一一永久绑定（对话框名称保持一致为 `<当前对话名称>-agy同事版`，有同名对话自动调用、无则自动创建），默认自动打开并复用独立可视化终端窗口实时展示提问、思考、测试与回复（严禁隐藏终端），且 `agy` 唯一改源码、Codex 审核并编写/运行交互测试（默认 `gpt-6.3-astra / max`，固定走 `7899` 代理，禁止过度设计）；
 - Antigravity 全局单例终端看门狗：在选定代理正常启动 Antigravity 后自动开启独立终端监听，仅恢复闪退对话，全部 Antigravity 窗口正常关闭后自动退出；
+- Antigravity 全局技能插件（`visual-explainer` 与 `humanizer`）：自动部署到 `%USERPROFILE%\.gemini\config\plugins\`，已做 Windows 路径/浏览器打开/CJK 排版及中文去 AI 味适配，通过 `agy plugin validate --strict` 严格校验；
 - DeepSeek (DSH) 默认安装并启用 dsh-purge 插件（安装器与右键启动器共用同一个幂等助手脚本）；
 - Codex 账号列表、用量显示与启动前账号切换；
 - 选完 AI 和代理后，直接在右键目录进入工具自身的交互界面；
@@ -37,6 +38,7 @@
 | Antigravity 看门狗 | `%USERPROFILE%\.ai-global-rules\tools\agy_watchdog.py` |
 | 跨 AI 同事子代理桥接 | `%USERPROFILE%\.ai-global-rules\tools\agy_peer_subagent.py` |
 | `agy` 全局 MCP / 插件 | `%USERPROFILE%\.gemini\config\mcp_config.json` 与 `plugins\ai-peer-subagents` |
+| `agy` 全局技能插件 | `%USERPROFILE%\.gemini\config\plugins\visual-explainer` 与 `plugins\humanizer` |
 | dsh-purge 插件 | `%USERPROFILE%\.dsh\profiles\dsh-tui\node_modules\dsh-purge-community` |
 | dsh-purge 安装助手 | `%USERPROFILE%\.ai-global-rules\tools\install-dsh-purge.ps1` |
 | 可恢复备份 | `%USERPROFILE%\.ai-global-rules-backup\时间戳-*` |
@@ -148,6 +150,9 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\卸载.ps1
 卸载.cmd / 卸载.ps1
 检查安装.cmd / 检查安装.ps1
 payload/
+  agy-plugins/
+    humanizer/
+    visual-explainer/
   global-rules/
     tools/install-dsh-purge.ps1
   launcher/

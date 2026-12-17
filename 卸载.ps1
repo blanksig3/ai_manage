@@ -172,6 +172,32 @@ if (Test-Path -LiteralPath $peerScriptUn -PathType Leaf) {
     }
 }
 
+if ($state.PSObject.Properties['agyPlugins'] -and @($state.agyPlugins).Count -gt 0) {
+    Write-Step '移走本包安装的 Antigravity 全局技能插件并恢复原副本（如有）'
+    $agyPluginsRoot = Join-Path $UserHome '.gemini\config\plugins'
+    $existedList = if ($state.original.PSObject.Properties['agyPluginsExisted']) { @($state.original.agyPluginsExisted) } else { @() }
+    foreach ($pluginName in @($state.agyPlugins)) {
+        if ([string]::IsNullOrWhiteSpace([string]$pluginName) -or ([string]$pluginName) -match '[\\/:*?"<>|]') { continue }
+        $pluginPath = Join-Path $agyPluginsRoot ([string]$pluginName)
+        Assert-ChildPath $pluginPath $agyPluginsRoot ("AGY 插件 $pluginName")
+        if (Test-Path -LiteralPath $pluginPath) {
+            $dstBak = Join-Path (Join-Path $uninstallBackup 'agy-plugins') ([string]$pluginName)
+            New-Item -ItemType Directory -Path (Split-Path -Parent $dstBak) -Force | Out-Null
+            Move-Item -LiteralPath $pluginPath -Destination $dstBak
+        }
+        if ($existedList -contains [string]$pluginName) {
+            $origPlugin = Join-Path (Join-Path $originalBackupDir 'agy-plugins') ([string]$pluginName)
+            if (Test-Path -LiteralPath $origPlugin -PathType Container) {
+                New-Item -ItemType Directory -Path $agyPluginsRoot -Force | Out-Null
+                Copy-Item -LiteralPath $origPlugin -Destination $pluginPath -Recurse -Force
+                Write-Ok "已恢复原插件：$pluginPath"
+            }
+        } else {
+            Write-Ok "已移走：$pluginPath"
+        }
+    }
+}
+
 if (-not $SkipRegistry -and -not [bool]$state.registrySkipped) {
     Write-Step '恢复安装前的右键菜单状态'
     foreach ($snapshot in @($state.original.registrySnapshots)) {

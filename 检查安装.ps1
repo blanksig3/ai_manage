@@ -168,6 +168,92 @@ if (Test-Path -LiteralPath $peerScript -PathType Leaf) {
     Fail "缺少跨 AI 子代理桥接脚本：$peerScript"
 }
 
+$agyPluginsDir = Join-Path $UserHome '.gemini\config\plugins'
+$expectedAgyPlugins = if ($state.PSObject.Properties['agyPlugins'] -and @($state.agyPlugins).Count -gt 0) {
+    @($state.agyPlugins)
+} else {
+    @('humanizer', 'visual-explainer')
+}
+$agyExeCmd = Get-Command 'agy.exe' -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+$agyExePath = if ($agyExeCmd -and (Test-Path -LiteralPath $agyExeCmd.Source -PathType Leaf)) {
+    $agyExeCmd.Source
+} elseif (Test-Path -LiteralPath (Join-Path $env:LOCALAPPDATA 'agy\bin\agy.exe') -PathType Leaf) {
+    Join-Path $env:LOCALAPPDATA 'agy\bin\agy.exe'
+} else {
+    ''
+}
+$agyListMap = @{}
+if (-not $TestRoot -and $agyExePath) {
+    try {
+        $agyListRaw = (& $agyExePath plugin list --json 2>$null) -join "`n"
+        if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($agyListRaw)) {
+            $agyListItems = $agyListRaw | ConvertFrom-Json
+            foreach ($item in @($agyListItems)) {
+                if ($item -and $item.PSObject.Properties['name']) {
+                    $agyListMap[[string]$item.name] = $item
+                }
+            }
+        }
+    } catch { }
+}
+foreach ($pluginName in $expectedAgyPlugins) {
+    $pluginRoot = Join-Path $agyPluginsDir $pluginName
+    $manifestFile = Join-Path $pluginRoot 'plugin.json'
+    $skillFile = Join-Path (Join-Path (Join-Path $pluginRoot 'skills') $pluginName) 'SKILL.md'
+    if (-not (Test-Path -LiteralPath $manifestFile -PathType Leaf)) {
+        Fail "Antigravity 全局插件清单缺失：$manifestFile"
+        continue
+    }
+    try {
+        $manifestObj = [IO.File]::ReadAllText($manifestFile, [Text.Encoding]::UTF8) | ConvertFrom-Json
+        if (-not $manifestObj.PSObject.Properties['name'] -or [string]$manifestObj.name -ne $pluginName) {
+            Fail "Antigravity 全局插件名称不匹配：$manifestFile"
+            continue
+        }
+    } catch {
+        Fail "Antigravity 全局插件清单损坏：$manifestFile"
+        continue
+    }
+    if (-not (Test-Path -LiteralPath $skillFile -PathType Leaf)) {
+        Fail "Antigravity 全局技能文件缺失：$skillFile"
+        continue
+    }
+    $skillText = [IO.File]::ReadAllText($skillFile, [Text.Encoding]::UTF8)
+    if ($skillText -notmatch '(?s)\A---\r?\n.*?^name:\s*\S+.*?^description:.*?\r?\n---' -and $skillText -notmatch '(?sm)\A---\r?\n.*?^name:\s*\S+.*?^description:.*?\r?\n---') {
+        Fail "Antigravity 全局技能 frontmatter 无效：$skillFile"
+        continue
+    }
+    if ($pluginName -eq 'visual-explainer') {
+        $veRender = Join-Path (Join-Path (Join-Path $pluginRoot 'skills\visual-explainer') 'kit') 'render.mjs'
+        $veRef = Join-Path (Join-Path (Join-Path $pluginRoot 'skills\visual-explainer') 'references') 'kit.md'
+        if (-not (Test-Path -LiteralPath $veRender -PathType Leaf) -or -not (Test-Path -LiteralPath $veRef -PathType Leaf)) {
+            Fail "visual-explainer 伴随渲染/参考文件缺失：$pluginRoot"
+            continue
+        }
+    }
+    if ($agyExePath) {
+        $valOut = & $agyExePath plugin validate $pluginRoot --strict 2>&1
+        if ($LASTEXITCODE -ne 0) {
+            Fail ("Antigravity 插件严格校验失败（{0}）：{1}" -f $pluginName, ($valOut -join ' '))
+            continue
+        }
+        if (-not $TestRoot -and $agyListMap.Count -gt 0) {
+            if (-not $agyListMap.ContainsKey($pluginName) -or -not [bool]$agyListMap[$pluginName].enabled) {
+                Fail "Antigravity 插件未处于启用发现状态：$pluginName"
+                continue
+            }
+            $skillsFound = if ($agyListMap[$pluginName].PSObject.Properties['skills']) { @($agyListMap[$pluginName].skills) } else { @() }
+            if ($skillsFound -notcontains $pluginName) {
+                Fail "Antigravity 未发现插件技能：$pluginName"
+                continue
+            }
+        }
+        Pass ("Antigravity 全局技能插件：{0}（严格校验与发现通过）" -f $pluginName)
+    } else {
+        Pass ("Antigravity 全局技能插件：{0}（文件与 frontmatter 完整；未检测到 agy.exe 跳过 CLI 校验）" -f $pluginName)
+    }
+}
+
 $purgeProfile = Join-Path (Join-Path $UserHome '.dsh') 'profiles\dsh-tui'
 $purgePkg = Join-Path $purgeProfile 'node_modules\dsh-purge-community\package.json'
 if (Test-Path -LiteralPath $purgePkg -PathType Leaf) {

@@ -207,7 +207,8 @@ Assert-ChildPath $LauncherDir $UserHome 'LauncherDir'
 $payloadRules = Join-Path $PSScriptRoot 'payload\global-rules'
 $payloadLauncher = Join-Path $PSScriptRoot 'payload\launcher\ai-picker.ps1'
 $configTemplate = Join-Path $PSScriptRoot 'payload\launcher\ai-tools.template.json'
-foreach ($required in @($payloadRules, $payloadLauncher, $configTemplate)) {
+$payloadAgyPlugins = Join-Path $PSScriptRoot 'payload\agy-plugins'
+foreach ($required in @($payloadRules, $payloadLauncher, $configTemplate, $payloadAgyPlugins)) {
     if (-not (Test-Path -LiteralPath $required)) { throw "安装包缺少：$required" }
 }
 
@@ -259,6 +260,9 @@ $pickerPath = Join-Path $LauncherDir 'ai-picker.ps1'
 $configPath = Join-Path $LauncherDir 'ai-tools.json'
 $claudeEntry = Join-Path $UserHome '.claude\CLAUDE.md'
 $codexEntry = Join-Path $UserHome '.codex\AGENTS.md'
+$agyPluginsDir = Join-Path $UserHome '.gemini\config\plugins'
+$agyPluginDirs = @(Get-ChildItem -LiteralPath $payloadAgyPlugins -Directory | Sort-Object Name)
+$agyPluginNames = @($agyPluginDirs | ForEach-Object { $_.Name })
 $ownerMarker = Join-Path $RulesDir '.portable-package-owner.json'
 Assert-ManagedBlockHealthy $claudeEntry
 Assert-ManagedBlockHealthy $codexEntry
@@ -279,6 +283,13 @@ if ($priorState -and $priorState.packageId -eq $PackageId) {
     $pickerExisted = Backup-IfExists $pickerPath (Join-Path $originalDir 'ai-picker.ps1')
     $configExisted = Backup-IfExists $configPath (Join-Path $originalDir 'ai-tools.json')
     $stateExisted = Backup-IfExists $statePath (Join-Path $originalDir 'install-state.json')
+    $agyPluginsExisted = @()
+    foreach ($pluginName in $agyPluginNames) {
+        $existingPlugin = Join-Path $agyPluginsDir $pluginName
+        if (Backup-IfExists $existingPlugin (Join-Path $originalDir (Join-Path 'agy-plugins' $pluginName))) {
+            $agyPluginsExisted += $pluginName
+        }
+    }
     $registrySnapshots = @()
     if (-not $SkipRegistry) {
         $registryBackupDir = Join-Path $originalDir 'registry'
@@ -293,6 +304,7 @@ if ($priorState -and $priorState.packageId -eq $PackageId) {
         pickerExisted = [bool]$pickerExisted
         configExisted = [bool]$configExisted
         stateExisted = [bool]$stateExisted
+        agyPluginsExisted = @($agyPluginsExisted)
         registrySnapshots = @($registrySnapshots)
     }
 }
@@ -322,6 +334,20 @@ if (Test-Path -LiteralPath $RulesDir) {
 }
 Move-Item -LiteralPath $stageRules -Destination $RulesDir
 Write-Ok $RulesDir
+
+Write-Step ("安装 Antigravity 全局技能插件（{0}）" -f ($agyPluginNames -join ' / '))
+New-Item -ItemType Directory -Path $agyPluginsDir -Force | Out-Null
+foreach ($pluginDir in $agyPluginDirs) {
+    $pluginDst = Join-Path $agyPluginsDir $pluginDir.Name
+    Assert-ChildPath $pluginDst $agyPluginsDir ("AGY 插件 $($pluginDir.Name)")
+    if (Test-Path -LiteralPath $pluginDst) {
+        $pluginBackup = Join-Path (Join-Path $operationBackup 'replaced-agy-plugins') $pluginDir.Name
+        New-Item -ItemType Directory -Path (Split-Path -Parent $pluginBackup) -Force | Out-Null
+        Move-Item -LiteralPath $pluginDst -Destination $pluginBackup
+    }
+    Copy-Item -LiteralPath $pluginDir.FullName -Destination $pluginDst -Recurse -Force
+    Write-Ok $pluginDst
+}
 
 Write-Step '安装并启用 dsh-purge 插件（DeepSeek (DSH) 默认增强）'
 $purgeHelper = Join-Path $RulesDir 'tools\install-dsh-purge.ps1'
@@ -439,6 +465,8 @@ $state = [pscustomobject]@{
     configPath = $configPath
     claudeEntry = $claudeEntry
     codexEntry = $codexEntry
+    agyPluginsDir = $agyPluginsDir
+    agyPlugins = @($agyPluginNames)
     registrySkipped = [bool]$SkipRegistry
     registryMode = $registryMode
     operationBackup = $operationBackup
@@ -500,6 +528,7 @@ if ($pythonExe) {
 Write-Host ''
 Write-Host '安装完成。' -ForegroundColor Green
 Write-Host "  全局规则：$RulesDir" -ForegroundColor Gray
+Write-Host "  AGY 插件：$agyPluginsDir（$($agyPluginNames -join '、')）" -ForegroundColor Gray
 Write-Host "  启动器：  $pickerPath" -ForegroundColor Gray
 Write-Host "  右键菜单：$MenuText（$registryMode）" -ForegroundColor Gray
 Write-Host "  dsh-purge： $($purgeState.status) $($purgeState.version)（profile $($purgeState.profile)）" -ForegroundColor Gray
