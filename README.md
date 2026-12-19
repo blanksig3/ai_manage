@@ -1,11 +1,12 @@
 # AI 全局规则 + 右键启动（Windows 便携版）
 
-当前版本：**0.0.8**（见 VERSION）。
+当前版本：**0.0.9**（见 VERSION）。
 
 这是一份可交给其他 Windows 用户使用的独立安装包，包含：
 
 - 全局规则、记忆路由、模板和自检工具；
-- “在此打开 AI 终端”右键菜单；
+- **Windows 11 右键一级菜单直达「在此打开 AI 终端」**：优先通过原生稀疏包 + `IExplorerCommand` COM 扩展直接注入 Win11 一级右键菜单（保留 Win11 新版右键样式，无需点「显示更多选项」）；未开启开发者模式的 Win11 电脑可选一键回退为经典完整右键菜单（纯 HKCU，卸载自动还原）；
+- **Windows Terminal 自动排查、自动下载安装与自动版本更新兼容**：Win10/Win11 安装与自检均自动排查 Windows Terminal（缺失时依次尝试 `winget`、GitHub 官方 `.msixbundle` 发行版、包内离线安装器自动补装）；右键入口永久绑定无版本号应用执行别名 `%LOCALAPPDATA%\Microsoft\WindowsApps\wt.exe`（Win11 COM 扩展也在每次点击时动态解析），彻底兼容微软商店后续自动更新；
 - Claude Code / Codex / Grok / Antigravity / DeepSeek (DSH) 与直连 / 7899 代理选择；
 - Antigravity 全局跨 AI 同事子代理 1 对 1 长期绑定与可视化终端联动：每个 `agy` 对话与一个独立持久的 Codex 对话一一永久绑定（对话框名称保持一致为 `<当前对话名称>-agy同事版`，有同名对话自动调用、无则自动创建），默认自动打开并复用独立可视化终端窗口实时展示提问、思考、测试与回复（严禁隐藏终端），且 `agy` 唯一改源码、Codex 审核并编写/运行交互测试（默认 `gpt-6.3-astra / max`，固定走 `7899` 代理，禁止过度设计）；
 - Antigravity 全局单例终端看门狗：在选定代理正常启动 Antigravity 后自动开启独立终端监听，仅恢复闪退对话，全部 Antigravity 窗口正常关闭后自动退出；
@@ -21,9 +22,9 @@
 
 1. 完整解压 ZIP；不要只单独复制某个脚本。
 2. 可先安装 Claude Code、Codex、Grok、Antigravity 或 DeepSeek (DSH)；选择 DeepSeek (DSH) 时若已装 Node.js，启动器会在首次缺少时自动通过 npm 安装，其他未安装的工具在选择时会打开安装说明。DeepSeek (DSH) 会同时装上 dsh-purge 插件并应用宿主补丁，装完重启一次 DSH 生效。
-3. 双击 `安装.cmd`。Windows 10 未安装 Windows Terminal 时会打开包内安装程序；请完成安装，回到原窗口按回车。若安装未完成，按提示重新运行。
-4. 安装完成后，在任意文件夹空白处或文件夹图标上右键，选择“在此打开 AI 终端”。Windows 11 通常位于“显示更多选项”中。
-5. 双击 `检查安装.cmd` 可再次核验。
+3. 双击 `安装.cmd`。安装器会自动排查 Windows Terminal（Win10/Win11 均支持）：未安装时自动通过 `winget` / GitHub 官方包 / 包内安装器下载安装；已安装则直接绑定无版本号稳定别名 `wt.exe`，避免后续版本自动更新后失效。
+4. 安装完成后，在任意文件夹空白处或文件夹图标上右键，**Windows 11 可在一级右键菜单直接看到「在此打开 AI 终端」（无需再点「显示更多选项」）**；若目标 Win11 电脑未开启开发者模式，安装器会提示可选回退为经典右键菜单（纯 HKCU，卸载自动还原）。
+5. 双击 `检查安装.cmd` 可再次核验；如遇右键或终端异常，可运行 `.\检查安装.ps1 -Repair` 自动排查并修复。
 
 不需要管理员权限；右键菜单只写当前用户的 `HKCU`。
 
@@ -34,6 +35,7 @@
 | 全局规则 | `%USERPROFILE%\.ai-global-rules` |
 | 启动器 | `%USERPROFILE%\.local\bin\ai-picker.ps1` |
 | 启动器配置 | `%USERPROFILE%\.local\bin\ai-tools.json` |
+| Win11 一级右键菜单组件 | `%USERPROFILE%\.local\bin\win11-menu\`（稀疏包 `AITerminalContextMenu`） |
 | 安装状态 | `%USERPROFILE%\.ai-global-rules-install.json` |
 | Antigravity 看门狗 | `%USERPROFILE%\.ai-global-rules\tools\agy_watchdog.py` |
 | 跨 AI 同事子代理桥接 | `%USERPROFILE%\.ai-global-rules\tools\agy_peer_subagent.py` |
@@ -118,12 +120,22 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\安装.ps1
 .\安装.ps1 -SkipDshPurge
 .\安装.ps1 -DshPurgeTarball D:\pkg\dsh-purge-community-1.7.20.tgz
 
+# Win11 右键一级菜单模式：Auto（默认优先原生一级菜单，不支持时提示回退经典菜单）/ Native / Classic / LegacyOnly
+.\安装.ps1 -Win11MenuMode Auto
+.\安装.ps1 -Win11MenuMode Classic
+
+# 跳过自动下载安装 Windows Terminal
+.\安装.ps1 -SkipTerminalInstall
+
+# 自动排查并修复右键菜单或缺失的 Windows Terminal
+.\检查安装.ps1 -Repair
+
 # 隔离测试：所有文件写入测试根，不碰真实注册表
 .\安装.ps1 -TestRoot C:\Temp\AI-Package-Test `
   -ClaudeExe C:\Temp\fake-claude.cmd -CodexExe C:\Temp\fake-codex.cmd
 ```
 
-安装器不修改 Windows Terminal 的 `settings.json`。Windows 10 需要先安装 Windows Terminal；安装窗口可能需要联网或 Microsoft Store，完成后须启用 `wt.exe` 应用执行别名。Windows 11 检测到 `wt.exe` 时使用 Windows Terminal，否则回退到 Windows PowerShell。
+安装器不修改 Windows Terminal 的 `settings.json`。Win10/Win11 安装时均会自动排查 Windows Terminal：缺失时依次尝试通过 `winget`、GitHub 官方 `.msixbundle`、包内安装器自动下载安装；写入右键菜单时只使用无版本号应用执行别名 `%LOCALAPPDATA%\Microsoft\WindowsApps\wt.exe`（Win11 原生 COM 扩展每次点击动态解析），彻底兼容 Windows Terminal 自动版本更新；若未安装或未启用别名则自动回退到 Windows PowerShell。
 
 ## 卸载
 
@@ -136,7 +148,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\卸载.ps1
 卸载器会：
 
 - 只删除 Claude/Codex 文件中的本包受管块；
-- 只恢复本包安装前记录的右键菜单状态；
+- 只恢复本包安装前记录的右键菜单状态（含注销 Win11 原生一级菜单稀疏包 `AITerminalContextMenu`、移走 `win11-menu` 目录，以及还原经典右键菜单回退项）；
 - 将已安装规则和启动器移入可恢复卸载备份；
 - 如安装前已有同名规则/脚本，恢复原副本；
 - 保留 Claude/Codex 会话和项目文件。
@@ -156,6 +168,13 @@ payload/
   global-rules/
     tools/install-dsh-purge.ps1
   launcher/
+  win11-menu/
+    AppxManifest.xml
+    AITerminalShellExt.dll
+    AITerminalMenuHost.exe
+    ai-terminal.ico
+    Assets/
+    src/
 manifest.sha256
 ```
 

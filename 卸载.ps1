@@ -11,6 +11,8 @@ Set-StrictMode -Version 2
 $PackageId = 'ai-global-rules-context-launcher-v1'
 $ManagedBegin = '<!-- AI-GLOBAL-RULES:BEGIN -->'
 $ManagedEnd = '<!-- AI-GLOBAL-RULES:END -->'
+$Win11PackageNameDefault = 'AITerminalContextMenu'
+$Win11ClassicMenuClsidPath = 'HKCU:\Software\Classes\CLSID\{86ca1aa0-34aa-4e8b-a509-50c905bae2a2}'
 
 function Write-Step([string]$Text) { Write-Host "==> $Text" -ForegroundColor Cyan }
 function Write-Ok([string]$Text) { Write-Host "    $Text" -ForegroundColor Green }
@@ -123,6 +125,16 @@ $rulesDir = Get-FullPath ([string]$state.rulesDir)
 $launcherDir = Get-FullPath ([string]$state.launcherDir)
 $pickerPath = Get-FullPath ([string]$state.pickerPath)
 $configPath = Get-FullPath ([string]$state.configPath)
+$win11MenuDir = if ($state.PSObject.Properties['win11MenuDir'] -and [string]$state.win11MenuDir) {
+    Get-FullPath ([string]$state.win11MenuDir)
+} else {
+    Get-FullPath (Join-Path $launcherDir 'win11-menu')
+}
+$win11PkgName = if ($state.PSObject.Properties['win11PackageName'] -and [string]$state.win11PackageName) {
+    [string]$state.win11PackageName
+} else {
+    $Win11PackageNameDefault
+}
 $claudeEntry = Get-FullPath ([string]$state.claudeEntry)
 $codexEntry = Get-FullPath ([string]$state.codexEntry)
 $originalBackupDir = Get-FullPath ([string]$state.original.backupDir)
@@ -130,6 +142,7 @@ Assert-ChildPath $rulesDir $UserHome 'rulesDir'
 Assert-ChildPath $launcherDir $UserHome 'launcherDir'
 Assert-SamePath $pickerPath (Join-Path $launcherDir 'ai-picker.ps1') 'pickerPath'
 Assert-SamePath $configPath (Join-Path $launcherDir 'ai-tools.json') 'configPath'
+Assert-ChildPath $win11MenuDir $UserHome 'win11MenuDir'
 Assert-SamePath $claudeEntry (Join-Path $UserHome '.claude\CLAUDE.md') 'claudeEntry'
 Assert-SamePath $codexEntry (Join-Path $UserHome '.codex\AGENTS.md') 'codexEntry'
 Assert-ChildPath $originalBackupDir $backupRoot 'original.backupDir'
@@ -138,7 +151,8 @@ if ($state.PSObject.Properties['operationBackup']) {
 }
 $allowedRegistryPaths = @(
     'HKCU:\Software\Classes\Directory\shell\AITerminalHere',
-    'HKCU:\Software\Classes\Directory\Background\shell\AITerminalHere'
+    'HKCU:\Software\Classes\Directory\Background\shell\AITerminalHere',
+    $Win11ClassicMenuClsidPath
 )
 foreach ($snapshot in @($state.original.registrySnapshots)) {
     if ([string]$snapshot.path -notin $allowedRegistryPaths) { throw "状态文件含越界注册表路径：$($snapshot.path)" }
@@ -200,17 +214,45 @@ if ($state.PSObject.Properties['agyPlugins'] -and @($state.agyPlugins).Count -gt
 
 if (-not $SkipRegistry -and -not [bool]$state.registrySkipped) {
     Write-Step '恢复安装前的右键菜单状态'
+    try {
+        $regWin11Pkg = @(Get-AppxPackage -Name $win11PkgName -ErrorAction SilentlyContinue)
+        if ($regWin11Pkg.Count -gt 0) {
+            $regWin11Pkg | Remove-AppxPackage -ErrorAction SilentlyContinue
+            Write-Ok "已注销 Win11 原生一级右键菜单：$win11PkgName"
+        }
+    } catch { }
+    $classicOverrideRestored = $false
     foreach ($snapshot in @($state.original.registrySnapshots)) {
-        $current = $null
-        if (Test-Path -LiteralPath ([string]$snapshot.path)) {
-            $current = (Get-ItemProperty -LiteralPath ([string]$snapshot.path) -Name 'AIContextLauncherManaged' -ErrorAction SilentlyContinue).AIContextLauncherManaged
+        $snapPath = [string]$snapshot.path
+        $current = ''
+        if (Test-Path -LiteralPath $snapPath) {
+            $prop = Get-ItemProperty -LiteralPath $snapPath -Name 'AIContextLauncherManaged' -ErrorAction SilentlyContinue
+            if ($prop -and $prop.PSObject.Properties['AIContextLauncherManaged']) {
+                $current = [string]$prop.AIContextLauncherManaged
+            }
         }
         if ($current -and $current -ne $PackageId) {
-            Write-Warn2 "右键项已被其他程序接管，保留：$($snapshot.path)"
+            Write-Warn2 "右键项已被其他程序接管，保留：$snapPath"
             continue
         }
+        if ($snapPath -ieq $Win11ClassicMenuClsidPath -and (Test-Path -LiteralPath $snapPath) -and ($current -ne $PackageId) -and (-not [bool]$snapshot.exists)) {
+            Write-Warn2 "Win11 经典菜单注册表项非本安装包写入，保留：$snapPath"
+            continue
+        }
+        $wasOverridePresent = ($snapPath -ieq $Win11ClassicMenuClsidPath) -and (Test-Path -LiteralPath $snapPath)
         Restore-RegistrySnapshot $snapshot
-        Write-Ok ([string]$snapshot.path)
+        if ($wasOverridePresent -and -not [bool]$snapshot.exists) { $classicOverrideRestored = $true }
+        Write-Ok $snapPath
+    }
+    if ($classicOverrideRestored) {
+        try {
+            Stop-Process -Name explorer -Force -ErrorAction SilentlyContinue
+            Start-Sleep -Milliseconds 700
+            if (-not (Get-Process -Name explorer -ErrorAction SilentlyContinue)) {
+                Start-Process -FilePath 'explorer.exe' | Out-Null
+            }
+            Write-Ok '已恢复 Win11 默认右键菜单样式并刷新资源管理器。'
+        } catch { }
     }
 }
 
@@ -234,6 +276,18 @@ if ([bool]$state.original.rulesExisted) {
 }
 
 Write-Step '恢复或移走启动器文件'
+if (Test-Path -LiteralPath $win11MenuDir -PathType Container) {
+    Move-Item -LiteralPath $win11MenuDir -Destination (Join-Path $uninstallBackup 'win11-menu') -Force
+    if ($state.original.PSObject.Properties['win11MenuExisted'] -and [bool]$state.original.win11MenuExisted) {
+        $origWin11Menu = Join-Path $originalBackupDir 'win11-menu'
+        if (Test-Path -LiteralPath $origWin11Menu -PathType Container) {
+            Copy-Item -LiteralPath $origWin11Menu -Destination $win11MenuDir -Recurse -Force
+            Write-Ok "已恢复：$win11MenuDir"
+        }
+    } else {
+        Write-Ok "已移走：$win11MenuDir"
+    }
+}
 foreach ($entry in @(
     [pscustomobject]@{ path=$pickerPath; existed=[bool]$state.original.pickerExisted; backup='ai-picker.ps1' },
     [pscustomobject]@{ path=$configPath; existed=[bool]$state.original.configExisted; backup='ai-tools.json' }

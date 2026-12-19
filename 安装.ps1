@@ -9,6 +9,9 @@ param(
     [string]$DshExe = '',
     [string]$DshPurgeTarball = '',
     [string]$TestRoot = '',
+    [ValidateSet('Auto', 'Native', 'Classic', 'LegacyOnly')]
+    [string]$Win11MenuMode = 'Auto',
+    [switch]$SkipTerminalInstall,
     [switch]$SkipRegistry,
     [switch]$SkipDshPurge,
     [switch]$Force
@@ -21,6 +24,8 @@ $PackageId = 'ai-global-rules-context-launcher-v1'
 $ManagedBegin = '<!-- AI-GLOBAL-RULES:BEGIN -->'
 $ManagedEnd = '<!-- AI-GLOBAL-RULES:END -->'
 $RegistryKeyName = 'AITerminalHere'
+$Win11PackageName = 'AITerminalContextMenu'
+$Win11ClassicMenuClsidPath = 'HKCU:\Software\Classes\CLSID\{86ca1aa0-34aa-4e8b-a509-50c905bae2a2}'
 $MenuText = '在此打开 AI 终端'
 
 function Write-Step([string]$Text) { Write-Host "==> $Text" -ForegroundColor Cyan }
@@ -31,6 +36,179 @@ function Write-Utf8NoBom([string]$Path, [string]$Text) {
 }
 function Write-Utf8Bom([string]$Path, [string]$Text) {
     [IO.File]::WriteAllText($Path, $Text, (New-Object Text.UTF8Encoding($true)))
+}
+function Write-Utf16LeBom([string]$Path, [string]$Text) {
+    [IO.File]::WriteAllText($Path, $Text, (New-Object Text.UnicodeEncoding($false, $true)))
+}
+function Test-IsWindows11 {
+    $v = [Environment]::OSVersion.Version
+    return ($v.Major -gt 10) -or ($v.Major -eq 10 -and $v.Build -ge 22000)
+}
+function Test-IsInteractiveConsole {
+    try {
+        return ([Environment]::UserInteractive -and -not [Console]::IsInputRedirected)
+    } catch {
+        return $false
+    }
+}
+function Invoke-ShellRefresh {
+    try {
+        if (-not ('AIShellNotify' -as [type])) {
+            Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public static class AIShellNotify { [DllImport("shell32.dll")] public static extern void SHChangeNotify(int wEventId, uint uFlags, IntPtr dwItem1, IntPtr dwItem2); }' -ErrorAction Stop | Out-Null
+        }
+        [AIShellNotify]::SHChangeNotify(0x08000000, 0, [IntPtr]::Zero, [IntPtr]::Zero)
+    } catch { }
+}
+function Restart-ExplorerShell {
+    try {
+        Stop-Process -Name explorer -Force -ErrorAction SilentlyContinue
+        Start-Sleep -Milliseconds 700
+        if (-not (Get-Process -Name explorer -ErrorAction SilentlyContinue)) {
+            Start-Process -FilePath 'explorer.exe' | Out-Null
+        }
+    } catch { }
+}
+function Resolve-WindowsTerminal {
+    # 始终优先使用无版本号的应用执行别名，避免微软商店自动更新 Windows Terminal 后路径失效。
+    foreach ($alias in @(
+        '%LOCALAPPDATA%\Microsoft\WindowsApps\wt.exe',
+        '%LOCALAPPDATA%\Microsoft\WindowsApps\Microsoft.WindowsTerminal_8wekyb3d8bbwe\wt.exe'
+    )) {
+        $expanded = [Environment]::ExpandEnvironmentVariables($alias)
+        if (Test-Path -LiteralPath $expanded -PathType Leaf) { return (Get-FullPath $expanded) }
+    }
+    $resolved = Resolve-Executable '' @('wt.exe') @()
+    if ($resolved -and $resolved -like '*\Program Files\WindowsApps\*') { return '' }
+    return $resolved
+}
+function Test-LocalProxyReachable([int]$Port = 7899) {
+    try {
+        $tcp = New-Object Net.Sockets.TcpClient
+        $iar = $tcp.BeginConnect('127.0.0.1', $Port, $null, $null)
+        $ok = $iar.AsyncWaitHandle.WaitOne(400, $false)
+        if ($ok) { $tcp.EndConnect($iar) }
+        $tcp.Close()
+        return [bool]$ok
+    } catch {
+        return $false
+    }
+}
+function Install-WindowsTerminalFromGitHub {
+    try {
+        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+    } catch { }
+    $headers = @{ 'User-Agent' = 'ai-manage-installer/0.0.9' }
+    $apiUrl = 'https://api.github.com/repos/microsoft/terminal/releases/latest'
+    $proxyUrl = ''
+    if ($env:HTTPS_PROXY) { $proxyUrl = $env:HTTPS_PROXY }
+    elseif ($env:HTTP_PROXY) { $proxyUrl = $env:HTTP_PROXY }
+
+    $release = $null
+    $tryProxies = @($proxyUrl)
+    if (-not $proxyUrl -and (Test-LocalProxyReachable 7899)) { $tryProxies += 'http://127.0.0.1:7899' }
+    elseif ($proxyUrl) { $tryProxies += '' }
+
+    $usedProxy = ''
+    foreach ($p in $tryProxies) {
+        try {
+            $irmParams = @{ Uri = $apiUrl; Headers = $headers; TimeoutSec = 20; ErrorAction = 'Stop' }
+            if ($p) { $irmParams['Proxy'] = $p }
+            $release = Invoke-RestMethod @irmParams
+            $usedProxy = $p
+            if ($release) { break }
+        } catch { }
+    }
+    if (-not $release -or -not $release.PSObject.Properties['assets']) { return $false }
+
+    $bundles = @($release.assets | Where-Object { $_.name -match '\.msixbundle$' -and $_.name -notmatch 'PreinstallKit' })
+    if ($bundles.Count -eq 0) { return $false }
+    $isW11 = Test-IsWindows11
+    $picked = if ($isW11) {
+        ($bundles | Where-Object { $_.name -match 'Win11' } | Select-Object -First 1)
+    } else {
+        ($bundles | Where-Object { $_.name -match 'Win10' } | Select-Object -First 1)
+    }
+    if (-not $picked) { $picked = $bundles | Select-Object -First 1 }
+    if (-not $picked -or -not $picked.browser_download_url) { return $false }
+
+    $tempBundle = Join-Path ([IO.Path]::GetTempPath()) $picked.name
+    try {
+        Write-Warn2 ("正在从 GitHub 官方发行版下载 Windows Terminal（{0}）……" -f $picked.name)
+        $dlParams = @{ Uri = [string]$picked.browser_download_url; OutFile = $tempBundle; Headers = $headers; TimeoutSec = 180; ErrorAction = 'Stop' }
+        if ($usedProxy) { $dlParams['Proxy'] = $usedProxy }
+        Invoke-WebRequest @dlParams
+        if (-not (Test-Path -LiteralPath $tempBundle -PathType Leaf)) { return $false }
+        Write-Warn2 '正在安装下载的 Windows Terminal 安装包……'
+        Add-AppxPackage -Path $tempBundle -ErrorAction Stop
+        return $true
+    } catch {
+        Write-Warn2 ("GitHub 官方包下载/安装失败：{0}" -f $_.Exception.Message)
+        return $false
+    } finally {
+        if (Test-Path -LiteralPath $tempBundle -PathType Leaf) {
+            Remove-Item -LiteralPath $tempBundle -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+function Ensure-WindowsTerminal([string]$PackageRoot, [bool]$SkipDownload) {
+    Write-Step '自动排查 Windows Terminal（兼容自动版本更新）'
+    $pkg = @(Get-AppxPackage -Name 'Microsoft.WindowsTerminal' -ErrorAction SilentlyContinue)
+    $wt = Resolve-WindowsTerminal
+    if ($wt) {
+        $verText = if ($pkg.Count -gt 0) { "v$($pkg[0].Version)" } else { '独立版' }
+        Write-Ok ("已检测到 Windows Terminal（{0}），稳定入口：{1}" -f $verText, $wt)
+        return $wt
+    }
+
+    if ($pkg.Count -eq 0 -and -not $SkipDownload) {
+        Write-Warn2 '未检测到 Windows Terminal，开始自动下载安装……'
+        $winget = Resolve-Executable '' @('winget.exe') @('%LOCALAPPDATA%\Microsoft\WindowsApps\winget.exe')
+        if ($winget) {
+            Write-Warn2 '尝试通过 winget 安装官方 Microsoft.WindowsTerminal（后续自动兼容版本更新）……'
+            try {
+                & $winget install --id Microsoft.WindowsTerminal -e --accept-package-agreements --accept-source-agreements
+            } catch {
+                Write-Warn2 ("winget 安装异常：{0}" -f $_.Exception.Message)
+            }
+            $pkg = @(Get-AppxPackage -Name 'Microsoft.WindowsTerminal' -ErrorAction SilentlyContinue)
+            $wt = Resolve-WindowsTerminal
+        }
+
+        if (-not $wt -and $pkg.Count -eq 0) {
+            if (Install-WindowsTerminalFromGitHub) {
+                $pkg = @(Get-AppxPackage -Name 'Microsoft.WindowsTerminal' -ErrorAction SilentlyContinue)
+                $wt = Resolve-WindowsTerminal
+            }
+        }
+
+        if (-not $wt -and $pkg.Count -eq 0) {
+            $terminalInstaller = Join-Path $PackageRoot 'Windows Terminal Installer.exe'
+            if (Test-Path -LiteralPath $terminalInstaller -PathType Leaf) {
+                Write-Warn2 '在线自动安装未完成，已回退打开包内自带的 Windows Terminal Installer.exe。'
+                Start-Process -FilePath $terminalInstaller | Out-Null
+                if (Test-IsInteractiveConsole) {
+                    Write-Warn2 '请在打开的窗口中完成安装；安装完成后回到此窗口按回车继续。'
+                    [void](Read-Host '完成安装后按回车继续')
+                }
+                $pkg = @(Get-AppxPackage -Name 'Microsoft.WindowsTerminal' -ErrorAction SilentlyContinue)
+                $wt = Resolve-WindowsTerminal
+            }
+        }
+    }
+
+    if ($wt) {
+        $verText = if ($pkg.Count -gt 0) { "v$($pkg[0].Version)" } else { '独立版' }
+        Write-Ok ("Windows Terminal 已就绪（{0}），稳定入口：{1}" -f $verText, $wt)
+        return $wt
+    }
+
+    if ($pkg.Count -gt 0) {
+        Write-Warn2 ("已检测到 Windows Terminal（v{0}），但未找到无版本号 wt.exe 别名。请在「设置 -> 应用 -> 高级应用设置 -> 应用执行别名」启用「终端 / wt.exe」。" -f $pkg[0].Version)
+        Write-Warn2 '为避免 Windows Terminal 升级后右键失效，安装器不会写死 Program Files\WindowsApps 带版本号路径；当前将回退使用 Windows PowerShell。'
+    } else {
+        Write-Warn2 '未能自动安装 Windows Terminal，当前将回退使用 Windows PowerShell；后续安装好 Windows Terminal 后可运行 检查安装.ps1 -Repair 自动切换。'
+    }
+    return ''
 }
 function Get-TextEncoding([string]$Path) {
     if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return (New-Object Text.UTF8Encoding($false)) }
@@ -208,7 +386,8 @@ $payloadRules = Join-Path $PSScriptRoot 'payload\global-rules'
 $payloadLauncher = Join-Path $PSScriptRoot 'payload\launcher\ai-picker.ps1'
 $configTemplate = Join-Path $PSScriptRoot 'payload\launcher\ai-tools.template.json'
 $payloadAgyPlugins = Join-Path $PSScriptRoot 'payload\agy-plugins'
-foreach ($required in @($payloadRules, $payloadLauncher, $configTemplate, $payloadAgyPlugins)) {
+$payloadWin11Menu = Join-Path $PSScriptRoot 'payload\win11-menu'
+foreach ($required in @($payloadRules, $payloadLauncher, $configTemplate, $payloadAgyPlugins, $payloadWin11Menu)) {
     if (-not (Test-Path -LiteralPath $required)) { throw "安装包缺少：$required" }
 }
 
@@ -216,28 +395,9 @@ Write-Step '验证安装包完整性'
 $verifiedFiles = Test-PackageManifest $PSScriptRoot
 Write-Ok "SHA-256 清单通过（$verifiedFiles 个文件）"
 
-# Windows 10 需要先安装 Terminal；隔离测试不启动外部安装程序。
+$detectedWt = ''
 if (-not $TestRoot) {
-    $build = [Environment]::OSVersion.Version.Build
-    if ([Environment]::OSVersion.Version.Major -eq 10 -and $build -lt 22000) {
-        Write-Step '检查 Windows Terminal'
-        $terminalPackage = @(Get-AppxPackage -Name 'Microsoft.WindowsTerminal' -ErrorAction SilentlyContinue)
-        $terminalCommand = Resolve-Executable '' @('wt.exe') @('%LOCALAPPDATA%\Microsoft\WindowsApps\wt.exe')
-        if ($terminalPackage.Count -eq 0 -or -not $terminalCommand) {
-            $terminalInstaller = Join-Path $PSScriptRoot 'Windows Terminal Installer.exe'
-            if (-not (Test-Path -LiteralPath $terminalInstaller -PathType Leaf)) { throw '缺少 Windows Terminal Installer.exe，请完整复制安装包。' }
-            Write-Warn2 'Windows 10 尚未检测到可用的 Windows Terminal，将打开安装程序。'
-            Write-Warn2 '请在打开的窗口中完成安装；安装完成后回到此窗口按回车。'
-            Start-Process -FilePath $terminalInstaller | Out-Null
-            [void](Read-Host '完成安装后按回车继续')
-            $terminalPackage = @(Get-AppxPackage -Name 'Microsoft.WindowsTerminal' -ErrorAction SilentlyContinue)
-            $terminalCommand = Resolve-Executable '' @('wt.exe') @('%LOCALAPPDATA%\Microsoft\WindowsApps\wt.exe')
-            if ($terminalPackage.Count -eq 0 -or -not $terminalCommand) {
-                throw '尚未检测到 Windows Terminal 或 wt.exe。请完成安装并启用应用执行别名，然后重新运行安装.cmd。'
-            }
-        }
-        Write-Ok '已检测到 Windows Terminal。'
-    }
+    $detectedWt = Ensure-WindowsTerminal $PSScriptRoot ([bool]$SkipTerminalInstall)
 }
 
 $claudePath = Resolve-Executable $ClaudeExe @('claude.exe','claude.cmd','claude') @('%APPDATA%\npm\claude.cmd','%APPDATA%\npm\claude.exe')
@@ -258,6 +418,7 @@ New-Item -ItemType Directory -Path $operationBackup -Force | Out-Null
 
 $pickerPath = Join-Path $LauncherDir 'ai-picker.ps1'
 $configPath = Join-Path $LauncherDir 'ai-tools.json'
+$win11MenuDir = Join-Path $LauncherDir 'win11-menu'
 $claudeEntry = Join-Path $UserHome '.claude\CLAUDE.md'
 $codexEntry = Join-Path $UserHome '.codex\AGENTS.md'
 $agyPluginsDir = Join-Path $UserHome '.gemini\config\plugins'
@@ -269,6 +430,18 @@ Assert-ManagedBlockHealthy $codexEntry
 
 if ($priorState -and $priorState.packageId -eq $PackageId) {
     $original = $priorState.original
+    if (-not $SkipRegistry) {
+        $existingSnapPaths = @($original.registrySnapshots | ForEach-Object { [string]$_.path })
+        if ($existingSnapPaths -notcontains $Win11ClassicMenuClsidPath) {
+            $regBackupDir = Join-Path ([string]$original.backupDir) 'registry'
+            $classicSnap = Get-RegistrySnapshot $Win11ClassicMenuClsidPath (Join-Path $regBackupDir 'win11-classic-menu.reg')
+            $original.registrySnapshots = @($original.registrySnapshots) + @($classicSnap)
+        }
+    }
+    if (-not $original.PSObject.Properties['win11MenuExisted']) {
+        $win11Ex = Backup-IfExists $win11MenuDir (Join-Path ([string]$original.backupDir) 'win11-menu')
+        $original | Add-Member -NotePropertyName 'win11MenuExisted' -NotePropertyValue ([bool]$win11Ex) -Force
+    }
 } else {
     $originalDir = Join-Path $operationBackup 'original'
     New-Item -ItemType Directory -Path $originalDir -Force | Out-Null
@@ -282,6 +455,7 @@ if ($priorState -and $priorState.packageId -eq $PackageId) {
     }
     $pickerExisted = Backup-IfExists $pickerPath (Join-Path $originalDir 'ai-picker.ps1')
     $configExisted = Backup-IfExists $configPath (Join-Path $originalDir 'ai-tools.json')
+    $win11MenuExisted = Backup-IfExists $win11MenuDir (Join-Path $originalDir 'win11-menu')
     $stateExisted = Backup-IfExists $statePath (Join-Path $originalDir 'install-state.json')
     $agyPluginsExisted = @()
     foreach ($pluginName in $agyPluginNames) {
@@ -296,6 +470,7 @@ if ($priorState -and $priorState.packageId -eq $PackageId) {
         $registrySnapshots = @(
             (Get-RegistrySnapshot "HKCU:\Software\Classes\Directory\shell\$RegistryKeyName" (Join-Path $registryBackupDir 'directory-shell.reg'))
             (Get-RegistrySnapshot "HKCU:\Software\Classes\Directory\Background\shell\$RegistryKeyName" (Join-Path $registryBackupDir 'directory-background.reg'))
+            (Get-RegistrySnapshot $Win11ClassicMenuClsidPath (Join-Path $registryBackupDir 'win11-classic-menu.reg'))
         )
     }
     $original = [pscustomobject]@{
@@ -303,6 +478,7 @@ if ($priorState -and $priorState.packageId -eq $PackageId) {
         rulesExisted = [bool]$rulesExisted
         pickerExisted = [bool]$pickerExisted
         configExisted = [bool]$configExisted
+        win11MenuExisted = [bool]$win11MenuExisted
         stateExisted = [bool]$stateExisted
         agyPluginsExisted = @($agyPluginsExisted)
         registrySnapshots = @($registrySnapshots)
@@ -428,29 +604,141 @@ $entryInstall = if ($priorState -and $priorState.packageId -eq $PackageId -and $
 Write-Ok $claudeEntry
 Write-Ok $codexEntry
 
+$shell = Resolve-Executable '' @('pwsh.exe','powershell.exe') @('%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe')
+$win11MenuIcon = Join-Path $win11MenuDir 'ai-terminal.ico'
+# 部署 Win11 一级右键菜单运行时文件与图标（始终落盘，隔离测试也不注册到系统）
+if (-not $SkipRegistry) {
+    try {
+        Get-AppxPackage -Name $Win11PackageName -ErrorAction SilentlyContinue | Remove-AppxPackage -ErrorAction SilentlyContinue
+    } catch { }
+}
+if (Test-Path -LiteralPath $win11MenuDir) {
+    [void](Backup-IfExists $win11MenuDir (Join-Path $operationBackup 'current-win11-menu'))
+    Remove-Item -LiteralPath $win11MenuDir -Recurse -Force
+}
+New-Item -ItemType Directory -Path $win11MenuDir -Force | Out-Null
+foreach ($menuFile in @('AppxManifest.xml', 'AITerminalShellExt.dll', 'AITerminalMenuHost.exe', 'ai-terminal.ico')) {
+    Copy-Item -LiteralPath (Join-Path $payloadWin11Menu $menuFile) -Destination (Join-Path $win11MenuDir $menuFile) -Force
+}
+Copy-Item -LiteralPath (Join-Path $payloadWin11Menu 'Assets') -Destination (Join-Path $win11MenuDir 'Assets') -Recurse -Force
+$iniContent = "[Launcher]`r`nMenuTitle=$MenuText`r`nPickerPath=$pickerPath`r`nShellPath=$shell`r`n"
+Write-Utf16LeBom (Join-Path $win11MenuDir 'launcher-config.ini') $iniContent
+
 $registryMode = '跳过（隔离测试）'
+$win11MenuActualMode = 'Skipped'
 if (-not $SkipRegistry) {
     Write-Step '写入右键菜单（仅 HKCU，无需管理员权限）'
-    $shell = Resolve-Executable '' @('pwsh.exe','powershell.exe') @('%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe')
-    $wt = Resolve-Executable '' @('wt.exe') @('%LOCALAPPDATA%\Microsoft\WindowsApps\wt.exe')
-    $targets = @(
+    $wt = if ($detectedWt) { $detectedWt } else { Resolve-WindowsTerminal }
+    $terminalLabel = if ($wt) { 'Windows Terminal' } else { 'Windows PowerShell' }
+    $classicTargets = @(
         [pscustomobject]@{ path="HKCU:\Software\Classes\Directory\shell\$RegistryKeyName"; variable='%1' },
         [pscustomobject]@{ path="HKCU:\Software\Classes\Directory\Background\shell\$RegistryKeyName"; variable='%V' }
     )
-    foreach ($target in $targets) {
-        $command = if ($wt) {
-            '"{0}" -d "{1}" "{2}" -NoExit -NoProfile -ExecutionPolicy Bypass -File "{3}" -WorkingDir "{1}"' -f $wt, $target.variable, $shell, $pickerPath
-        } else {
-            '"{0}" -NoExit -NoProfile -ExecutionPolicy Bypass -File "{1}" -WorkingDir "{2}"' -f $shell, $pickerPath, $target.variable
+    $writeClassicEntries = {
+        foreach ($target in $classicTargets) {
+            $command = if ($wt) {
+                '"{0}" -d "{1}" "{2}" -NoExit -NoProfile -ExecutionPolicy Bypass -File "{3}" -WorkingDir "{1}"' -f $wt, $target.variable, $shell, $pickerPath
+            } else {
+                '"{0}" -NoExit -NoProfile -ExecutionPolicy Bypass -File "{1}" -WorkingDir "{2}"' -f $shell, $pickerPath, $target.variable
+            }
+            New-Item -Path $target.path -Force | Out-Null
+            New-ItemProperty -Path $target.path -Name 'MUIVerb' -Value $MenuText -PropertyType String -Force | Out-Null
+            New-ItemProperty -Path $target.path -Name 'AIContextLauncherManaged' -Value $PackageId -PropertyType String -Force | Out-Null
+            if (Test-Path -LiteralPath $win11MenuIcon -PathType Leaf) {
+                New-ItemProperty -Path $target.path -Name 'Icon' -Value "$win11MenuIcon,0" -PropertyType String -Force | Out-Null
+            }
+            New-Item -Path (Join-Path $target.path 'command') -Force | Out-Null
+            Set-Item -LiteralPath (Join-Path $target.path 'command') -Value $command
         }
-        New-Item -Path $target.path -Force | Out-Null
-        New-ItemProperty -Path $target.path -Name 'MUIVerb' -Value $MenuText -PropertyType String -Force | Out-Null
-        New-ItemProperty -Path $target.path -Name 'AIContextLauncherManaged' -Value $PackageId -PropertyType String -Force | Out-Null
-        New-Item -Path (Join-Path $target.path 'command') -Force | Out-Null
-        Set-Item -LiteralPath (Join-Path $target.path 'command') -Value $command
     }
-    $registryMode = if ($wt) { 'Windows Terminal' } else { 'Windows PowerShell' }
-    Write-Ok "启动方式：$registryMode"
+    $removeOwnedClassicEntries = {
+        foreach ($target in $classicTargets) {
+            if (Test-Path -LiteralPath $target.path) {
+                $prop = Get-ItemProperty -LiteralPath $target.path -Name 'AIContextLauncherManaged' -ErrorAction SilentlyContinue
+                $owner = if ($prop -and $prop.PSObject.Properties['AIContextLauncherManaged']) { [string]$prop.AIContextLauncherManaged } else { '' }
+                if ($owner -eq $PackageId) {
+                    Remove-Item -LiteralPath $target.path -Recurse -Force -ErrorAction SilentlyContinue
+                }
+            }
+        }
+    }
+    $removeOwnedClassicMenuOverride = {
+        if (Test-Path -LiteralPath $Win11ClassicMenuClsidPath) {
+            $prop = Get-ItemProperty -LiteralPath $Win11ClassicMenuClsidPath -Name 'AIContextLauncherManaged' -ErrorAction SilentlyContinue
+            $owner = if ($prop -and $prop.PSObject.Properties['AIContextLauncherManaged']) { [string]$prop.AIContextLauncherManaged } else { '' }
+            if ($owner -eq $PackageId) {
+                Remove-Item -LiteralPath $Win11ClassicMenuClsidPath -Recurse -Force -ErrorAction SilentlyContinue
+                Restart-ExplorerShell
+            }
+        }
+    }
+    $enableClassicMenuOverride = {
+        New-Item -Path $Win11ClassicMenuClsidPath -Force | Out-Null
+        New-ItemProperty -Path $Win11ClassicMenuClsidPath -Name 'AIContextLauncherManaged' -Value $PackageId -PropertyType String -Force | Out-Null
+        $inproc = Join-Path $Win11ClassicMenuClsidPath 'InprocServer32'
+        New-Item -Path $inproc -Force | Out-Null
+        Set-Item -LiteralPath $inproc -Value ''
+        Restart-ExplorerShell
+    }
+
+    $isW11 = Test-IsWindows11
+    $isX64 = [Environment]::Is64BitOperatingSystem -and ($env:PROCESSOR_ARCHITECTURE -eq 'AMD64' -or $env:PROCESSOR_ARCHITEW6432 -eq 'AMD64')
+
+    if ($isW11 -and $Win11MenuMode -in @('Auto', 'Native')) {
+        $nativeRegistered = $false
+        $nativeErr = ''
+        if ($isX64) {
+            try {
+                Add-AppxPackage -Register (Join-Path $win11MenuDir 'AppxManifest.xml') -ExternalLocation $win11MenuDir -ErrorAction Stop
+                $regPkg = Get-AppxPackage -Name $Win11PackageName -ErrorAction SilentlyContinue
+                if ($regPkg) { $nativeRegistered = $true }
+            } catch {
+                $nativeErr = $_.Exception.Message
+            }
+        } else {
+            $nativeErr = '当前系统非 x64 架构，跳过原生 Win11 COM 扩展。'
+        }
+
+        if ($nativeRegistered) {
+            & $removeOwnedClassicEntries
+            & $removeOwnedClassicMenuOverride
+            Invoke-ShellRefresh
+            $win11MenuActualMode = 'Native'
+            $registryMode = "Win11 原生一级菜单（$terminalLabel）"
+            Write-Ok "已注册 Win11 原生一级右键菜单（保留 Win11 新版右键样式，无需「显示更多选项」，动态解析 wt.exe 兼容自动更新）。"
+        } else {
+            & $writeClassicEntries
+            Write-Warn2 ("Win11 原生一级菜单注册未成功（通常因为未开启 Windows 开发者模式）：{0}" -f $nativeErr)
+            $useClassicFallback = $false
+            if ($Win11MenuMode -eq 'Auto' -and (Test-IsInteractiveConsole)) {
+                $ans = Read-Host '是否回退切换为 Win10 经典右键菜单以便右击直接显示（纯 HKCU，卸载自动还原）？[Y/n]'
+                if ([string]::IsNullOrWhiteSpace($ans) -or $ans.Trim() -match '^(y|yes)$') {
+                    $useClassicFallback = $true
+                }
+            }
+            if ($useClassicFallback) {
+                & $enableClassicMenuOverride
+                $win11MenuActualMode = 'ClassicOverride'
+                $registryMode = "Win11 经典右键回退（$terminalLabel）"
+                Write-Ok '已切换为经典完整右键菜单，右击即可直接看到「在此打开 AI 终端」（卸载时自动还原）。'
+            } else {
+                $win11MenuActualMode = 'LegacyOnly'
+                $registryMode = "传统右键菜单（$terminalLabel）"
+                Write-Warn2 '已写入传统右键菜单（位于「显示更多选项」中）。如需 Win11 右击直接显示，可开启「设置 -> 系统 -> 开发者选项 -> 开发者模式」后重跑安装，或运行 .\安装.ps1 -Win11MenuMode Classic。'
+            }
+        }
+    } elseif ($isW11 -and $Win11MenuMode -eq 'Classic') {
+        & $writeClassicEntries
+        & $enableClassicMenuOverride
+        $win11MenuActualMode = 'ClassicOverride'
+        $registryMode = "Win11 经典右键回退（$terminalLabel）"
+        Write-Ok '已启用 Win11 经典完整右键菜单（卸载时自动还原）。'
+    } else {
+        & $writeClassicEntries
+        $win11MenuActualMode = 'LegacyOnly'
+        $registryMode = $terminalLabel
+        Write-Ok "启动方式：$registryMode"
+    }
 }
 
 $installedRulesManifest = Join-Path $RulesDir '.installed-manifest.sha256'
@@ -463,6 +751,9 @@ $state = [pscustomobject]@{
     launcherDir = $LauncherDir
     pickerPath = $pickerPath
     configPath = $configPath
+    win11MenuDir = $win11MenuDir
+    win11MenuMode = $win11MenuActualMode
+    win11PackageName = $Win11PackageName
     claudeEntry = $claudeEntry
     codexEntry = $codexEntry
     agyPluginsDir = $agyPluginsDir

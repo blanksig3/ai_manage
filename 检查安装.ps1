@@ -2,7 +2,8 @@
 param(
     [string]$UserHome = $env:USERPROFILE,
     [string]$TestRoot = '',
-    [switch]$SkipRegistry
+    [switch]$SkipRegistry,
+    [switch]$Repair
 )
 
 $ErrorActionPreference = 'Stop'
@@ -11,8 +12,49 @@ Set-StrictMode -Version 2
 $PackageId = 'ai-global-rules-context-launcher-v1'
 $ManagedBegin = '<!-- AI-GLOBAL-RULES:BEGIN -->'
 $ManagedEnd = '<!-- AI-GLOBAL-RULES:END -->'
+$Win11ClassicMenuClsidPath = 'HKCU:\Software\Classes\CLSID\{86ca1aa0-34aa-4e8b-a509-50c905bae2a2}'
 $script:Failures = New-Object 'Collections.Generic.List[string]'
 $script:Warnings = New-Object 'Collections.Generic.List[string]'
+
+function Resolve-WindowsTerminal {
+    foreach ($alias in @(
+        '%LOCALAPPDATA%\Microsoft\WindowsApps\wt.exe',
+        '%LOCALAPPDATA%\Microsoft\WindowsApps\Microsoft.WindowsTerminal_8wekyb3d8bbwe\wt.exe'
+    )) {
+        $expanded = [Environment]::ExpandEnvironmentVariables($alias)
+        if (Test-Path -LiteralPath $expanded -PathType Leaf) { return (Get-FullPath $expanded) }
+    }
+    $cmd = Get-Command 'wt.exe' -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($cmd) {
+        $candidate = if ($cmd.Path) { $cmd.Path } else { $cmd.Source }
+        if ($candidate -and (Test-Path -LiteralPath $candidate -PathType Leaf) -and ($candidate -notlike '*\Program Files\WindowsApps\*')) {
+            return (Get-FullPath $candidate)
+        }
+    }
+    return ''
+}
+function Resolve-ShellPath {
+    foreach ($name in @('pwsh.exe', 'powershell.exe')) {
+        $cmd = Get-Command $name -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($cmd) {
+            $candidate = if ($cmd.Path) { $cmd.Path } else { $cmd.Source }
+            if ($candidate -and (Test-Path -LiteralPath $candidate -PathType Leaf)) { return (Get-FullPath $candidate) }
+        }
+    }
+    return (Get-FullPath '%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe')
+}
+function Repair-WindowsTerminalIfMissing {
+    $pkg = @(Get-AppxPackage -Name 'Microsoft.WindowsTerminal' -ErrorAction SilentlyContinue)
+    $wt = Resolve-WindowsTerminal
+    if ($wt -or $pkg.Count -gt 0) { return $wt }
+    Write-Host '[REPAIR] 未检测到 Windows Terminal，正在尝试通过 winget 自动下载安装……' -ForegroundColor Cyan
+    $wgCmd = Get-Command 'winget.exe' -ErrorAction SilentlyContinue | Select-Object -First 1
+    $winget = if ($wgCmd) { if ($wgCmd.Path) { $wgCmd.Path } else { $wgCmd.Source } } else { [Environment]::ExpandEnvironmentVariables('%LOCALAPPDATA%\Microsoft\WindowsApps\winget.exe') }
+    if ($winget -and (Test-Path -LiteralPath $winget -PathType Leaf)) {
+        try { & $winget install --id Microsoft.WindowsTerminal -e --accept-package-agreements --accept-source-agreements } catch { }
+    }
+    return (Resolve-WindowsTerminal)
+}
 
 function Get-FullPath([string]$Path) { return [IO.Path]::GetFullPath([Environment]::ExpandEnvironmentVariables($Path)).TrimEnd('\') }
 function Assert-ChildPath([string]$Child, [string]$Parent, [string]$Name) {
@@ -278,16 +320,106 @@ foreach ($key in $expectedPins.Keys) {
 if ($missingPins.Count -eq 0) { Pass 'dsh-purge profile 已固定（PURGE_PROFILE_DIR / DSH_PROFILE）' }
 else { Warn ("dsh-purge profile 未固定：{0}；重跑 tools\install-dsh-purge.ps1。" -f ($missingPins -join '、')) }
 
+if (-not $TestRoot) {
+    $wtPkg = @(Get-AppxPackage -Name 'Microsoft.WindowsTerminal' -ErrorAction SilentlyContinue)
+    $wtExe = Resolve-WindowsTerminal
+    if (-not $wtExe -and $Repair) {
+        $wtExe = Repair-WindowsTerminalIfMissing
+        $wtPkg = @(Get-AppxPackage -Name 'Microsoft.WindowsTerminal' -ErrorAction SilentlyContinue)
+    }
+    if ($wtExe) {
+        $wtVer = if ($wtPkg.Count -gt 0) { "v$($wtPkg[0].Version)" } else { '独立版' }
+        Pass ("Windows Terminal 稳定入口（{0}，兼容自动更新）：{1}" -f $wtVer, $wtExe)
+    } elseif ($wtPkg.Count -gt 0) {
+        Warn ("已安装 Windows Terminal（v{0}），但未启用 wt.exe 应用执行别名；右键将自动回退 PowerShell。" -f $wtPkg[0].Version)
+    } else {
+        Warn '未检测到 Windows Terminal；可运行 .\检查安装.ps1 -Repair 或重跑 安装.cmd 自动下载安装。'
+    }
+}
+
 if (-not $SkipRegistry -and -not [bool]$state.registrySkipped) {
-    foreach ($path in @(
-        'HKCU:\Software\Classes\Directory\shell\AITerminalHere',
-        'HKCU:\Software\Classes\Directory\Background\shell\AITerminalHere'
-    )) {
-        if (-not (Test-Path -LiteralPath $path)) { Fail "右键项缺失：$path"; continue }
-        $marker = (Get-ItemProperty -LiteralPath $path -Name 'AIContextLauncherManaged' -ErrorAction SilentlyContinue).AIContextLauncherManaged
-        $command = (Get-Item -LiteralPath (Join-Path $path 'command')).GetValue('')
-        if ($marker -eq $PackageId -and $command -like "*$pickerPath*") { Pass "右键项：$path" }
-        else { Fail "右键项内容不匹配：$path" }
+    $win11Mode = if ($state.PSObject.Properties['win11MenuMode']) { [string]$state.win11MenuMode } else { 'LegacyOnly' }
+    $win11PkgName = if ($state.PSObject.Properties['win11PackageName']) { [string]$state.win11PackageName } else { 'AITerminalContextMenu' }
+    $win11Dir = if ($state.PSObject.Properties['win11MenuDir']) { [string]$state.win11MenuDir } else { Join-Path ([string]$state.launcherDir) 'win11-menu' }
+
+    if ($win11Mode -eq 'Native') {
+        $manifestFile = Join-Path $win11Dir 'AppxManifest.xml'
+        $dllFile = Join-Path $win11Dir 'AITerminalShellExt.dll'
+        $hostFile = Join-Path $win11Dir 'AITerminalMenuHost.exe'
+        $iniFile = Join-Path $win11Dir 'launcher-config.ini'
+        $missingMenuFiles = @($manifestFile, $dllFile, $hostFile, $iniFile | Where-Object { -not (Test-Path -LiteralPath $_ -PathType Leaf) })
+        if ($missingMenuFiles.Count -gt 0) {
+            Fail ("Win11 原生右键菜单文件缺失：{0}" -f ($missingMenuFiles -join ', '))
+        } else {
+            $regPkg = @(Get-AppxPackage -Name $win11PkgName -ErrorAction SilentlyContinue)
+            if (($regPkg.Count -eq 0 -or (Get-FullPath ([string]$regPkg[0].InstallLocation)) -ine (Get-FullPath $win11Dir)) -and $Repair) {
+                Write-Host '[REPAIR] 正在重新注册 Win11 原生一级右键菜单……' -ForegroundColor Cyan
+                try {
+                    $regPkg | Remove-AppxPackage -ErrorAction SilentlyContinue
+                    Add-AppxPackage -Register $manifestFile -ExternalLocation $win11Dir -ErrorAction Stop
+                    $regPkg = @(Get-AppxPackage -Name $win11PkgName -ErrorAction SilentlyContinue)
+                } catch { }
+            }
+            if ($regPkg.Count -eq 0) {
+                Fail "Win11 原生一级右键菜单未注册：$win11PkgName"
+            } elseif ((Get-FullPath ([string]$regPkg[0].InstallLocation)) -ine (Get-FullPath $win11Dir)) {
+                Fail ("Win11 原生一级右键菜单位置不匹配：{0}" -f $regPkg[0].InstallLocation)
+            } else {
+                $iniText = [IO.File]::ReadAllText($iniFile, (New-Object Text.UnicodeEncoding($false, $true)))
+                if ($iniText -like "*PickerPath=$pickerPath*") {
+                    Pass "Win11 原生一级右键菜单：$win11PkgName（无需「显示更多选项」，运行时动态解析 wt.exe 兼容自动更新）"
+                } else {
+                    Fail "Win11 原生菜单配置未指向当前启动器：$iniFile"
+                }
+            }
+        }
+    } else {
+        if ($win11Mode -eq 'ClassicOverride') {
+            $inprocPath = Join-Path $Win11ClassicMenuClsidPath 'InprocServer32'
+            if (Test-Path -LiteralPath $inprocPath) {
+                Pass 'Win11 经典右键菜单回退：已启用（右击直接显示）'
+            } else {
+                Fail "Win11 经典右键菜单回退项缺失：$inprocPath"
+            }
+        }
+        $classicChecks = @(
+            [pscustomobject]@{ path='HKCU:\Software\Classes\Directory\shell\AITerminalHere'; variable='%1' },
+            [pscustomobject]@{ path='HKCU:\Software\Classes\Directory\Background\shell\AITerminalHere'; variable='%V' }
+        )
+        foreach ($entry in $classicChecks) {
+            $path = $entry.path
+            if (-not (Test-Path -LiteralPath $path)) { Fail "右键项缺失：$path"; continue }
+            $prop = Get-ItemProperty -LiteralPath $path -Name 'AIContextLauncherManaged' -ErrorAction SilentlyContinue
+            $marker = if ($prop -and $prop.PSObject.Properties['AIContextLauncherManaged']) { [string]$prop.AIContextLauncherManaged } else { '' }
+            $command = (Get-Item -LiteralPath (Join-Path $path 'command')).GetValue('')
+            $launcherExe = ''
+            if ($command -match '^"([^"]+)"') { $launcherExe = $Matches[1] }
+            elseif ($command -match '^(\S+)') { $launcherExe = $Matches[1] }
+            $brokenExe = (-not $launcherExe) -or (-not (Test-Path -LiteralPath $launcherExe -PathType Leaf)) -or ($launcherExe -like '*\Program Files\WindowsApps\*')
+            if ($brokenExe -and $Repair -and $marker -eq $PackageId) {
+                $wtRep = Resolve-WindowsTerminal
+                $shellRep = Resolve-ShellPath
+                $newCmd = if ($wtRep) {
+                    '"{0}" -d "{1}" "{2}" -NoExit -NoProfile -ExecutionPolicy Bypass -File "{3}" -WorkingDir "{1}"' -f $wtRep, $entry.variable, $shellRep, $pickerPath
+                } else {
+                    '"{0}" -NoExit -NoProfile -ExecutionPolicy Bypass -File "{1}" -WorkingDir "{2}"' -f $shellRep, $pickerPath, $entry.variable
+                }
+                Set-Item -LiteralPath (Join-Path $path 'command') -Value $newCmd
+                $command = $newCmd
+                $launcherExe = if ($wtRep) { $wtRep } else { $shellRep }
+                $brokenExe = $false
+                Write-Host ("[REPAIR] 已自动修复右键项启动路径：{0} -> {1}" -f $path, $launcherExe) -ForegroundColor Cyan
+            }
+            if ($marker -ne $PackageId -or $command -notlike "*$pickerPath*") {
+                Fail "右键项内容不匹配：$path"
+            } elseif (-not $launcherExe -or -not (Test-Path -LiteralPath $launcherExe -PathType Leaf)) {
+                Fail "右键项启动程序不存在：$launcherExe（$path）"
+            } elseif ($launcherExe -like '*\Program Files\WindowsApps\*') {
+                Fail "右键项指向带版本号的 WindowsApps 路径，Windows Terminal 升级后会失效：$launcherExe"
+            } else {
+                Pass "右键项：$path"
+            }
+        }
     }
 }
 
@@ -297,6 +429,9 @@ if ($script:Warnings.Count -gt 0) {
 }
 if ($script:Failures.Count -gt 0) {
     Write-Host "检查失败：$($script:Failures.Count) 项。" -ForegroundColor Red
+    if (-not $Repair) {
+        Write-Host '提示：可运行 .\检查安装.ps1 -Repair 或重新双击 安装.cmd 自动排查并修复。' -ForegroundColor Yellow
+    }
     exit 1
 }
 Write-Host '检查完成：全部通过。' -ForegroundColor Green
